@@ -20,10 +20,11 @@ RoboMaster 自定义终端的操作端：把 RMCS 的控制数据经 MQTT 送进
 
 ## 当前进度
 
-- B0、B1、B5a、B2、B2b 已完成；
+- B0、B1、B5a、B2、B2b、B3 已完成；
+- B3 的 `teleop-sim`、`referee-sim` 与 `scripts/sim-demo.sh` 已可在容器里独立运行；
 - I0 的 Link、组件、`launch-rmcs` 级和 60 B/600 s 延迟基线已通过；
 - **I0 runtime / 桥 D5 因 RMCS 运行时控制和下游消费未完成而暂时挂起**；
-- 下一阶段优先推进 B3 模拟器、B4 `teleop-node`；
+- 下一阶段推进 B4 `teleop-node`；
 - 当前延迟基线：不绑核 p50 0.137 ms、p99 0.282 ms、p99.9 0.452 ms；绑核会放大尾部；
 - B5b GUI/GPU 容器尚未开始；
 - 详细状态见[施工计划](docs/teleop-client-implementation-plan.md)，延迟结果见[延迟测试报告](docs/latency-test-report.md)。
@@ -137,7 +138,7 @@ ln -sfn build/dev/compile_commands.json compile_commands.json
 不装 Docker 也能编，需要自己装依赖：
 
 ```bash
-sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtest-dev
+sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtest-dev libpaho-mqtt-dev
 
 cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 ```
@@ -169,7 +170,7 @@ journalctl --user -u teleop-node -f
 
 ### IPC 探针
 
-B2b 的 `ipc-probe` 可以单独运行：没有 RMCS 时保持 `DISCONNECTED` 并按 100 ms→2 s 退避，不会阻塞或退出。当前还没有 `teleop-node`，`ipc-probe` 是唯一可运行的客户端端点。
+B2b 的 `ipc-probe` 可以单独运行：没有 RMCS 时保持 `DISCONNECTED` 并按 100 ms→2 s 退避，不会阻塞或退出。当前还没有 `teleop-node`；B3 增加了 `teleop-sim` / `referee-sim`，`ipc-probe` 仍是唯一的 IPC 客户端。
 
 ```bash
 # 无 RMCS 自测：正常跑完并打印连接尝试/退避/最后错误
@@ -204,6 +205,31 @@ python3 -m venv ~/.venvs/teleop-plot
 
 > `--latency` 是桥发送→客户端接收的单向延迟；`--rtt` 从 `queue_down` 起算，包含客户端下行节拍和桥的 50/75 Hz 调度。
 > `--record` 会为每个 `UpData` 写一行 CSV，并自动生成同名 `.meta.json`；`--record-meta PATH` 可覆盖 metadata 路径。
+
+### 模拟器（B3）
+
+`teleop-sim` 冒充终端桥（UDS server），`referee-sim` 冒充裁判系统（MQTT client）。两者都不依赖 `teleop-node`，B3 用 `ipc-probe` 和 `mosquitto_pub` 替身验收。
+
+> 镜像需要先重建一次（base 新增 `libpaho-mqtt-dev`）：`./docker/build.sh dev`。
+
+```bash
+# 一键 dry-run：起 mosquitto + referee-sim + teleop-sim + ipc-probe，并断言计数
+./docker/dev-shell.sh -- bash -lc './scripts/sim-demo.sh --dry-run --duration 10'
+
+# 单独跑：先起本地 broker
+mosquitto -c docker/mosquitto.conf &
+./build/dev/tools/referee_sim/referee-sim --duration 10
+
+# 假终端桥 + 现有 probe（75 Hz 上行 / 50 Hz 下行）
+./build/dev/tools/teleop_sim/teleop-sim --socket /tmp/teleop-sim/control.sock --duration 10 &
+./build/dev/tools/ipc_probe/ipc-probe --socket /tmp/teleop-sim/control.sock \
+    --duration 10 --down-hz 50 --stats
+
+# 故障注入：每 3 s 断开一次，probe 应自动重连
+./build/dev/tools/teleop_sim/teleop-sim --socket /tmp/teleop-sim/control.sock --drop-every 3
+```
+
+> B3 不做图传模拟；UDP 3334 的假图传留到 M0/B5b 的前端视频联调。`referee-sim` 用 Paho `MQTTAsync` 发 23 路下行、收 8 路上行（v1 不实现 `KeyboardMouseControl`）。
 
 ## 目录
 

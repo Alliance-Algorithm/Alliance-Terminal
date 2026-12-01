@@ -2,10 +2,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v1.12 |
-| 状态 | **施工中**（B0、B1、B5a、B2、B2b 已完成；I0 Link/组件/launch 和 600 s 基线已通过，**runtime 因外部依赖挂起**；下一阶段 B3/B4） |
-| 日期 | 2026-11-22 |
-| 关联文档 | `teleop-client-architecture.md`（v1.8）、`custom-terminal-protocol.md`、`teleop-client-dev-environment.md`（v0.3）、`ipc-protocol.md`（v1.1）、`logging.md` |
+| 文档版本 | v1.13 |
+| 状态 | **施工中**（B0、B1、B5a、B2、B2b、B3 已完成；I0 Link/组件/launch 和 600 s 基线已通过，**runtime 因外部依赖挂起**；下一阶段 B4） |
+| 日期 | 2026-11-29 |
+| 关联文档 | `teleop-client-architecture.md`（v1.9）、`custom-terminal-protocol.md`、`teleop-client-dev-environment.md`（v0.3）、`ipc-protocol.md`（v1.1）、`logging.md` |
 
 > 本文是"**怎么建**"的施工图：顺序、目录、批次、验收标准。
 > "**为什么这么设计**"在架构文档里，本文不重复。
@@ -41,7 +41,7 @@ B0 骨架
         └─► （B3 的 MQTT 侧也可以只依赖 rm_proto，但 IPC 两端优先）
 ```
 
-> **当前优先**：B2b 已完成；I0 的 Link/组件/launch 级已通过，收口 `rmcs-runtime` 运行时后开始 B3/B4。桥仓不是本计划的批次，D0–D5 见桥仓 `docs/design.md`。
+> **当前优先**：B3 已完成；I0 的 Link/组件/launch 级已通过，`rmcs-runtime` 运行时仍挂起；当前推进 B4。桥仓不是本计划的批次，D0–D5 见桥仓 `docs/design.md`。
 
 **硬约束（每批都要守）**：
 
@@ -95,7 +95,7 @@ Alliance-Terminal/
 ├─ tools/
 │  ├─ ipc_probe/ ★               独立 IPC 探针（无 protobuf；客户端 IPC 端联调用）
 │  ├─ teleop_sim/ ★              假终端桥（75 Hz / 50 Hz + 故障注入）
-│  └─ referee_sim/ ★             假裁判系统（发 23 条、收 8 条、假图传）
+│  └─ referee_sim/ ★             假裁判系统（发 23 条、收 8 条；图传模拟后续）
 ├─ tests/
 │  ├─ unit/ ★
 │  ├─ integration/ ★
@@ -261,10 +261,14 @@ ctest -R 'frame|seqpacket|session|control_link|ipc_headers'
 
 | 项 | 内容 |
 |---|---|
-| 目标 | 没有真实硬件也能产出数据；在 I0 之后开始 |
-| 交付物 | `tools/teleop_sim/**`（假终端桥：75 Hz `CustomControl`、50 Hz `CustomByteBlock`、断连/慢消费者注入）、`tools/referee_sim/**`（发 23 条下行、收 8 条上行、假图传）、`scripts/sim-demo.sh` |
-| 出口条件 | 两个模拟器各自能独立跑；`referee_sim` 能收到 `teleop_sim` 之外任何客户端发的上行 |
-| 验收 | `./scripts/sim-demo.sh --dry-run` 打印双方收发计数 |
+| 目标 | 没有真实硬件也能产出数据；在 I0 非 runtime 部分通过后开始（runtime 挂起不阻塞） |
+| 交付物 | `tools/teleop_sim/**`（假终端桥：75 Hz `UpData`、1 Hz `Health`、收 50 Hz `DownData`、断连/慢读/停发注入）、`tools/referee_sim/**`（Paho `MQTTAsync`：发 23 条下行 50/10/5/1 Hz；收 8 条上行并解码计数）、`scripts/sim-demo.sh`（`--dry-run`） |
+| 出口条件 | 两个模拟器各自能独立跑；`referee_sim` 能收到 `teleop_sim` 之外任何客户端发的上行；容器内 `dev`/`ci` 全绿 |
+| 验收 | `./scripts/sim-demo.sh --dry-run` 打印双方收发计数；CI 追加同一命令（5 s） |
+
+> B3 **不做图传模拟**：UDP 3334 的假图传推迟到 M0/B5b 的前端视频联调。上行按 v1 口径收 **8 条**（`KeyboardMouseControl` 不实现）。
+>
+> 没有 `teleop-node` 时，`--dry-run` 用 `ipc-probe` 顶替节点的 IPC 侧、用 `mosquitto_pub` 发一条空 `CustomControl` 顶替“任意 MQTT 客户端”，因此 B3 可与 B4 解耦验收。
 
 ### B4 通信进程（2.5 天）
 
@@ -346,13 +350,13 @@ ls ~/.local/share/teleop/sessions/*/   # 应有 mqtt_up.pb.zst / mqtt_down.pb.zs
 | B2 IPC | ✅ 完成 | 2026-11-20 | `libs/teleop_ipc` 自包含库：frame/seqpacket/session/control_link/wire + vendored `tl::expected`；`test_frame`/`test_seqpacket`/`test_session`/`test_control_link`/`test_ipc_headers`；容器内 `dev` 与 `ci`（含头文件 `-Werror` smoke）全绿；独立 CMake 工程 `add_subdirectory` 可消费 |
 | B2b 客户端 IPC | ✅ 完成 | 2026-11-21 | `src/core` + `IpClient` + `ipc-probe`；13 个客户端用例（握手/超时/版本/peercred/单槽/限速/`EAGAIN`/无桥退避）+ `test_core`；宿主 Debug/Release `-Werror` 全绿；Link/组件/launch 联调已过；I0 运行时见下一行 |
 | I0 两端联调 | ⏸ 挂起 | 2026-11-22 | Link/组件/launch 和 60 B/600 s 基线已过；runtime 因 RMCS 运行时控制、下游 CustomByteBlock 消费未完成而挂起；恢复后补 root/权限/restart/慢消费者/两端计数 |
-| B3 模拟器 | ⬜ 未开始 | — | **下一批开始**；先做 `teleop_sim` + `referee_sim` |
-| B4 通信进程 | ⬜ 未开始 | — | B3 后开始；复用 B2b 的 `ipc_client` |
+| B3 模拟器 | ✅ 完成 | 2026-11-29 | `teleop_sim`（75 Hz UpData / 1 Hz Health / 收 50 Hz DownData / 断连·慢读·停发注入）+ `referee_sim`（Paho `MQTTAsync`，23 路下行 85 msg/s、8 路上行解码计数）+ `sim-demo.sh --dry-run`；容器内 `dev`/`ci` 全绿，CI 增加 5 s dry-run；图传模拟推迟到 M0 |
+| B4 通信进程 | ⬜ 未开始 | — | **下一批**；复用 B2b 的 `ipc_client`，扩展 `sim-demo.sh` 全链路 |
 | B5b GUI/GPU 容器 | ⬜ 未开始 | — | M0 之前做 |
 
 > 状态用 ⬜ 未开始 / 🟡 进行中 / ✅ 完成 / ⏸ 挂起 / ⛔ 受阻。每批完成后在此追加一行结论（做了什么、没做什么、遗留什么）。
 >
-> B2 的协议与范围已在 v1.3 定稿并落地（代码见 `libs/teleop_ipc`）；B2b 已完成；I0 的非 runtime 部分已通过。终端桥另见其独立仓的文档，不计入本表。当前优先顺序：**B3 → B4**；I0 runtime 等外部依赖完成后再恢复。
+> B2 的协议与范围已在 v1.3 定稿并落地（代码见 `libs/teleop_ipc`）；B2b 已完成；I0 的非 runtime 部分已通过。终端桥另见其独立仓的文档，不计入本表。B3 已完成，当前优先顺序：**B4**；I0 runtime 等外部依赖完成后再恢复。
 
 ### 9.1 延迟测量（2026-11-22）
 
@@ -402,7 +406,7 @@ RMCS 运行时控制负责人和下游 `CustomByteBlock` 消费组件尚未完�
   3. 下游能消费 `CustomByteBlock`；
   4. socket/uid/peercred 权限清单通过；
   5. 600 s、restart、慢消费者、两端计数对齐。
-- 当前先推进客户端 B3（两个模拟器）和 B4（`teleop-node`）；
+- B3（两个模拟器）已完成；当前推进 B4（`teleop-node`）；
 - B4 结束前用真实桥 `terminal_test.yaml` 做一次 TestSource 冒烟，不把 `teleop_sim` 当作真桥验收；
 - 外部依赖到位后恢复 I0 runtime，再进入生产验收。
 
@@ -425,3 +429,4 @@ RMCS 运行时控制负责人和下游 `CustomByteBlock` 消费组件尚未完�
 | v1.10 | 2026-11-22 | 项目进度整理：I0 补记 60 B/120 s 延迟基线；README 当前进度同步；下一阶段仍是 I0 runtime/600 s，之后 B3/B4 |
 | v1.11 | 2026-11-22 | 600 s 不绑核基线完成（00）：p50 0.137 ms、p99 0.282 ms、p99.9 0.452 ms、max 3.42 ms、>1 ms 12/44,925；120 s 结果一致；README/计划/报告同步 |
 | v1.12 | 2026-11-22 | 计划调整：I0 runtime / 桥 D5 因 RMCS 运行时控制和下游消费未完成而挂起；B3/B4 优先；保留 I0 恢复条件，并要求 B4 结束前用真实桥做 TestSource 冒烟 |
+| v1.13 | 2026-11-29 | **B3 落地**：`teleop_sim` + `referee_sim` + `sim-demo.sh --dry-run`；`referee_sim` 用 Paho `MQTTAsync`（同步 API 的 QoS1 publish 约 90 ms/条，会拖垮 50 Hz）；23 路下行 85 msg/s、8 路上行；base 镜像加 `libpaho-mqtt-dev`；CI 加 5 s dry-run；**B3 不做图传模拟**，推迟到 M0；架构文档上行口径 9→8 |

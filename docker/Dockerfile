@@ -20,6 +20,7 @@ RUN apt-get update \
         cmake \
         git \
         libgtest-dev \
+        libpaho-mqtt-dev \
         libprotobuf-dev \
         ninja-build \
         pkg-config \

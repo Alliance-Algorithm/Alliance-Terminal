@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v1.8 |
+| 文档版本 | v1.9 |
 | 状态 | **架构封板**（第 19 节仅剩外部对接信息，不阻塞实现） |
-| 日期 | 2026-11-21 |
+| 日期 | 2026-11-29 |
 | 目标平台 | Linux x86_64 桌面（笔记本 / NUC），X11 与 Wayland |
 | 项目性质 | 非商业，开源交流 |
 | 变更方式 | 标注 **【定稿】** 的条目为已决策；变更需新增 ADR（`docs/adr/NNNN-*.md`） |
@@ -1227,7 +1227,7 @@ teleop-client/
 │  └─ uilink/  # 展示链路 client
 ├─ assets/                     # Git LFS
 ├─ tools/teleop_sim/           # Apache-2.0，终端桥参考实现 + 故障注入
-├─ tools/referee_sim/          # Apache-2.0，假裁判系统：发 23 条下行 / 收 9 条上行 / 假图传
+├─ tools/referee_sim/          # Apache-2.0，假裁判系统：发 23 条下行 / 收 8 条上行（图传模拟后续）
 ├─ tests/  unit / integration / fuzz
 ├─ docs/   architecture.md  ipc-protocol.md  adr/
 └─ packaging/ appimage/ deb/ docker-dev/
@@ -1404,7 +1404,7 @@ DCO（不用 CLA）；SPDX 头 + `REUSE.toml`；README 双语；`ipc-protocol.md
 ### 16.5 为"交流"必须有的三样
 
 1. **`teleop_sim`**：终端桥的参考实现（75 Hz 快照、下行数据块、故障注入），Apache-2.0；
-2. **`referee_sim`**：假裁判系统（发 23 条下行、收 9 条上行、假图传），Apache-2.0；
+2. **`referee_sim`**：假裁判系统（发 23 条下行、收 8 条上行；假图传后续补），Apache-2.0；
 3. **样例会话**：`--replay sample_session/` 一条命令即可看完整效果。
 
 ```bash
@@ -1506,3 +1506,4 @@ DCO（不用 CLA）；SPDX 头 + `REUSE.toml`；README 双语；`ipc-protocol.md
 | **v1.6** | **2026-11-20** | **IPC 与终端桥定稿**：AT-Bridge 更名 `rmcs_terminal_bridge`；帧头全大端、双版本号、每端 session/seq、65536/65504 上限；payload 三层边界（数据段/官方 envelope/IPC envelope），客户端不解 payload；展示链路消息号 1–7；`rmcs-runtime` 部署（0666 + allowed_uid 1000 + 节点 allowed_peer_uid 0）；新增 `docs/ipc-protocol.md` |
 | **v1.7** | **2026-11-20** | **实现前收口**：`DOWN_DATA` 的“可靠”限定为 SEQPACKET 传输层，应用层 `EAGAIN` 丢弃并计数；IPC 改为单线程（`Session` 非线程安全）；明确无 RMCS 时通信进程独立运行（`DISCONNECTED` + 退避，MQTT/录制/UI 照常）；补失败分类（可恢复 / LOST / FATAL）与健康超时只置状态 |
 | **v1.8** | **2026-11-21** | **日志规范**：正式日志统一 `[时间][类别][模块]详情`（如 `[0001][INFO][UDS] ...`）；只记状态/重试/周期摘要/错误，不逐帧；新增 [`logging.md`](logging.md)；`ipc-probe --stats` 保留为诊断输出 |
+| v1.9 | 2026-11-29 | `referee_sim` 上行口径 9→8（v1 不实现 `KeyboardMouseControl`）；假图传从 B3 推迟到 M0/B5b |
