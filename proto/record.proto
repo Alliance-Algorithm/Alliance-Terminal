@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+// 会话数据文件（mqtt_up.pb.zst / mqtt_down.pb.zst）的单条记录。
+// 文件外层格式见 src/record/format.hpp：
+//   16 B 文件头 + 重复的 [u32 little-endian 长度 + Record] + zstd。
+package teleop.record;
+
+enum Direction {
+  DIRECTION_MARKER = 0;
+  DIRECTION_UP = 1;
+  DIRECTION_DOWN = 2;
+}
+
+enum Marker {
+  MARKER_NONE = 0;
+  MARKER_IPC_CONNECTED = 1;
+  MARKER_IPC_DISCONNECTED = 2;
+  MARKER_MQTT_CONNECTED = 3;
+  MARKER_MQTT_DISCONNECTED = 4;
+  MARKER_RECORD_STARTED = 5;
+  MARKER_RECORD_STOPPED = 6;
+  MARKER_CLIENT_ID_CHANGED = 7;
+  MARKER_UI_RECORD_STARTED = 8;
+  MARKER_UI_RECORD_STOPPED = 9;
+}
+
+message Record {
+  int64    t_mono_ns = 1;  // 上行=桥产出时刻；下行=收到时刻；marker=事件时刻
+  uint32   topic_id  = 2;  // 1..32；marker 为 0
+  Direction direction = 3;
+  bytes    payload   = 4;  // 官方 protobuf 原样字节；marker 可为空
+  Marker   marker    = 5;
+}

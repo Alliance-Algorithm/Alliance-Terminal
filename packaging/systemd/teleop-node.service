@@ -1,0 +1,14 @@
+[Unit]
+Description=Teleop communication node
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/teleop-node --config %h/.config/teleop/node.toml
+Restart=always
+RestartSec=0.2
+KillSignal=SIGTERM
+TimeoutStopSec=10
+Environment=HOME=%h
+
+[Install]
+WantedBy=default.target

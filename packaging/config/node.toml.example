@@ -1,0 +1,31 @@
+# teleop-node 配置示例。复制到 ~/.config/teleop/node.toml。
+# 相对路径不展开，~ 会展开为 $HOME。
+
+[ipc]
+socket_path = "~/.local/state/teleop/run/rmcs/control.sock"
+# 开发机同 uid 用 -1；rmcs-runtime(root) 部署时改成 0。
+allowed_peer_uid = -1
+down_hz = 50
+health_timeout_ms = 3000
+
+[mqtt]
+broker = "tcp://192.168.12.1:3333"
+client_id = "1"
+keep_alive_s = 30
+connect_timeout_s = 5
+max_buffered_messages = 64
+
+[record]
+session_root = "~/.local/share/teleop/sessions"
+# off | ui | auto；auto 用于无人值守录制，ui 等前端发 START_RECORD。
+mode = "ui"
+flush_interval_ms = 100
+queue_capacity = 512
+
+[ui]
+socket_path = "~/.local/state/teleop/run/ui.sock"
+allowed_peer_uid = -1
+health_hz = 1
+
+[log]
+level = "info"

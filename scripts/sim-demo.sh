@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# B3 一键联调：mosquitto + referee-sim + teleop-sim + ipc-probe。
+# B3/B4 一键联调：mosquitto + referee-sim + teleop-sim + teleop-node。
 #
-# --dry-run 不启动 teleop-node：ipc-probe 顶替节点的 IPC 侧，
-# mosquitto_pub 顶替"任意 MQTT 客户端"发一条上行，验证 referee-sim 能收到。
+# 默认全链路：起 node、录制，并检查 mqtt_up.pb.zst / mqtt_down.pb.zst / manifest.json。
+# --dry-run 不启动 teleop-node：ipc-probe 顶替节点 IPC 侧，mosquitto_pub 顶替 MQTT 客户端（B3）。
 
 set -euo pipefail
 
@@ -15,9 +15,9 @@ keep=0
 
 usage() {
     cat <<'EOF'
-Usage: scripts/sim-demo.sh --dry-run [options]
+Usage: scripts/sim-demo.sh [options]
 
-  --dry-run            run simulators + ipc-probe, no teleop-node (B3)
+  --dry-run            simulators + ipc-probe, no teleop-node (B3)
   --duration SEC       run time, >= 3 (default 10)
   --broker-port PORT   MQTT broker port (default 1883)
   --build-dir DIR      build tree with tools (default: first of build/dev, build/ci, build/release)
@@ -51,10 +51,6 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
-if [ "$dry_run" -ne 1 ]; then
-    echo "full demo needs teleop-node (B4); use --dry-run for now" >&2
-    exit 2
-fi
 case "$duration" in
     '' | *[!0-9]*) echo "invalid --duration" >&2; exit 2 ;;
 esac
@@ -88,15 +84,26 @@ build_dir=$(resolve_build_dir)
 teleop_sim_bin="$build_dir/tools/teleop_sim/teleop-sim"
 referee_sim_bin="$build_dir/tools/referee_sim/referee-sim"
 ipc_probe_bin="$build_dir/tools/ipc_probe/ipc-probe"
+node_bin="$build_dir/src/node/teleop-node"
 
-for binary in "$teleop_sim_bin" "$referee_sim_bin" "$ipc_probe_bin"; do
+binaries=("$teleop_sim_bin" "$referee_sim_bin")
+if [ "$dry_run" -eq 1 ]; then
+    binaries+=("$ipc_probe_bin")
+else
+    binaries+=("$node_bin")
+fi
+for binary in "${binaries[@]}"; do
     if [ ! -x "$binary" ]; then
         echo "missing binary: $binary" >&2
         echo "build first: cmake --preset dev && cmake --build --preset dev" >&2
         exit 2
     fi
 done
-for command in mosquitto mosquitto_pub; do
+commands=(mosquitto)
+if [ "$dry_run" -eq 1 ]; then
+    commands+=(mosquitto_pub)
+fi
+for command in "${commands[@]}"; do
     if ! command -v "$command" >/dev/null 2>&1; then
         echo "missing command: $command (run inside the dev container)" >&2
         exit 2
@@ -109,11 +116,13 @@ broker_pid=""
 sim_pid=""
 referee_pid=""
 probe_pid=""
+node_pid=""
 broker_started=0
+node_rc=0
 
 cleanup() {
     set +e
-    for pid in "$probe_pid" "$sim_pid" "$referee_pid"; do
+    for pid in "$node_pid" "$probe_pid" "$sim_pid" "$referee_pid"; do
         if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null
         fi
@@ -122,7 +131,7 @@ cleanup() {
         kill "$broker_pid" 2>/dev/null
         wait "$broker_pid" 2>/dev/null
     fi
-    for pid in "$probe_pid" "$sim_pid" "$referee_pid"; do
+    for pid in "$node_pid" "$probe_pid" "$sim_pid" "$referee_pid"; do
         if [ -n "$pid" ]; then
             wait "$pid" 2>/dev/null
         fi
@@ -196,17 +205,29 @@ if [ ! -S "$socket" ]; then
     exit 2
 fi
 
-"$ipc_probe_bin" --socket "$socket" --duration "$duration" --down-hz 50 --stats \
-    >"$tmp/probe.log" 2>&1 &
-probe_pid=$!
+if [ "$dry_run" -eq 1 ]; then
+    "$ipc_probe_bin" --socket "$socket" --duration "$duration" --down-hz 50 --stats \
+        >"$tmp/probe.log" 2>&1 &
+    probe_pid=$!
 
-sleep 2
-mosquitto_pub -p "$broker_port" -t CustomControl -n
-mosquitto_pub -p "$broker_port" -t CommonCommand -q 1 -n
+    sleep 2
+    mosquitto_pub -p "$broker_port" -t CustomControl -n
+    mosquitto_pub -p "$broker_port" -t CommonCommand -q 1 -n
 
-for pid in "$probe_pid" "$sim_pid" "$referee_pid"; do
-    wait "$pid" 2>/dev/null || true
-done
+    for pid in "$probe_pid" "$sim_pid" "$referee_pid"; do
+        wait "$pid" 2>/dev/null || true
+    done
+else
+    "$node_bin" --socket "$socket" --broker "tcp://127.0.0.1:$broker_port" \
+        --session-root "$tmp/sessions" --record-mode auto --client-id 1 \
+        --duration "$duration" >"$tmp/node.log" 2>&1 &
+    node_pid=$!
+    wait "$node_pid" || node_rc=$?
+    node_pid=""
+    for pid in "$sim_pid" "$referee_pid"; do
+        wait "$pid" 2>/dev/null || true
+    done
+fi
 
 metric() {
     local summary=$1
@@ -216,7 +237,10 @@ metric() {
 
 teleop_summary=$(grep -m1 '^SUMMARY teleop_sim ' "$tmp/teleop.log" || true)
 referee_summary=$(grep -m1 '^SUMMARY referee_sim ' "$tmp/referee.log" || true)
-probe_stop=$(grep -m1 'probe stop' "$tmp/probe.log" || true)
+probe_stop=""
+if [ "$dry_run" -eq 1 ]; then
+    probe_stop=$(grep -m1 'probe stop' "$tmp/probe.log" || true)
+fi
 
 echo
 echo "== teleop-sim =="
@@ -231,15 +255,24 @@ if [ -n "$referee_summary" ]; then
 else
     echo "(no summary)"
 fi
-echo "== ipc-probe =="
-if [ -n "$probe_stop" ]; then
-    echo "$probe_stop"
+if [ "$dry_run" -eq 1 ]; then
+    echo "== ipc-probe =="
+    if [ -n "$probe_stop" ]; then
+        echo "$probe_stop"
+    else
+        echo "(no summary)"
+    fi
 else
-    echo "(no summary)"
+    echo "== teleop-node (tail) =="
+    if [ -f "$tmp/node.log" ]; then
+        tail -3 "$tmp/node.log" || true
+    else
+        echo "(no log)"
+    fi
 fi
 
 fail=0
-if [ -z "$teleop_summary" ] || [ -z "$referee_summary" ] || [ -z "$probe_stop" ]; then
+if [ -z "$teleop_summary" ] || [ -z "$referee_summary" ]; then
     fail=1
 else
     up_tx=$(metric "$teleop_summary" up_tx)
@@ -277,9 +310,58 @@ else
         echo "FAIL: referee-sim up_bad=${up_bad:-0}" >&2
         fail=1
     fi
-    if ! printf '%s\n' "$probe_stop" | grep -q 'state=active'; then
-        echo "FAIL: ipc-probe not active" >&2
-        fail=1
+
+    if [ "$dry_run" -eq 1 ]; then
+        if ! printf '%s\n' "$probe_stop" | grep -q 'state=active'; then
+            echo "FAIL: ipc-probe not active" >&2
+            fail=1
+        fi
+    else
+        if [ "$node_rc" -ne 0 ]; then
+            echo "FAIL: teleop-node exit=$node_rc" >&2
+            fail=1
+        fi
+        session=$(find "$tmp/sessions" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)
+        if [ -z "$session" ]; then
+            echo "FAIL: no session directory under $tmp/sessions" >&2
+            fail=1
+        else
+            manifest="$session/manifest.json"
+            for file in manifest.json mqtt_up.pb.zst mqtt_down.pb.zst; do
+                if [ ! -f "$session/$file" ]; then
+                    echo "FAIL: missing $session/$file" >&2
+                    fail=1
+                fi
+            done
+            if [ -f "$session/mqtt_up.pb.zst" ] && ! zstd -t "$session/mqtt_up.pb.zst" >/dev/null 2>&1; then
+                echo "FAIL: mqtt_up.pb.zst is not valid zstd" >&2
+                fail=1
+            fi
+            if [ -f "$session/mqtt_down.pb.zst" ] && ! zstd -t "$session/mqtt_down.pb.zst" >/dev/null 2>&1; then
+                echo "FAIL: mqtt_down.pb.zst is not valid zstd" >&2
+                fail=1
+            fi
+            if [ -f "$manifest" ]; then
+                if ! grep -q '"state": "finalized"' "$manifest"; then
+                    echo "FAIL: manifest not finalized" >&2
+                    fail=1
+                fi
+                up_records=$(sed -n 's/.*"up_records": \([0-9][0-9]*\).*/\1/p' "$manifest" | head -1)
+                down_records=$(sed -n 's/.*"down_records": \([0-9][0-9]*\).*/\1/p' "$manifest" | head -1)
+                min_rec_up=$((duration * 75 * 6 / 10))
+                min_rec_down=$((duration * 50 * 5 / 10))
+                if [ "${up_records:-0}" -lt "$min_rec_up" ]; then
+                    echo "FAIL: recorded up_records=${up_records:-0} < $min_rec_up" >&2
+                    fail=1
+                fi
+                if [ "${down_records:-0}" -lt "$min_rec_down" ]; then
+                    echo "FAIL: recorded down_records=${down_records:-0} < $min_rec_down" >&2
+                    fail=1
+                fi
+                echo "session: $session"
+                echo "manifest counters: up_records=${up_records:-0} down_records=${down_records:-0}"
+            fi
+        fi
     fi
 fi
 
@@ -288,9 +370,17 @@ if [ "$fail" -ne 0 ]; then
     echo "--- logs ($tmp) ---" >&2
     tail -20 "$tmp/teleop.log" >&2 || true
     tail -20 "$tmp/referee.log" >&2 || true
-    tail -20 "$tmp/probe.log" >&2 || true
+    if [ "$dry_run" -eq 1 ]; then
+        tail -20 "$tmp/probe.log" >&2 || true
+    else
+        tail -40 "$tmp/node.log" >&2 || true
+    fi
     exit 1
 fi
 
 echo
-echo "sim-demo dry-run ok"
+if [ "$dry_run" -eq 1 ]; then
+    echo "sim-demo dry-run ok"
+else
+    echo "sim-demo ok"
+fi

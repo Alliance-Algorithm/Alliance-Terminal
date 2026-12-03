@@ -2,10 +2,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v1.13 |
-| 状态 | **施工中**（B0、B1、B5a、B2、B2b、B3 已完成；I0 Link/组件/launch 和 600 s 基线已通过，**runtime 因外部依赖挂起**；下一阶段 B4） |
-| 日期 | 2026-11-29 |
-| 关联文档 | `teleop-client-architecture.md`（v1.9）、`custom-terminal-protocol.md`、`teleop-client-dev-environment.md`（v0.3）、`ipc-protocol.md`（v1.1）、`logging.md` |
+| 文档版本 | v1.14 |
+| 状态 | **施工中**（B0、B1、B5a、B2、B2b、B3、**B4a** 已完成；I0 Link/组件/launch 和 600 s 基线已通过，**runtime 因外部依赖挂起**；下一阶段 B4b） |
+| 日期 | 2026-12-02 |
+| 关联文档 | `teleop-client-architecture.md`（v1.10）、`custom-terminal-protocol.md`、`teleop-client-dev-environment.md`（v0.3）、`ipc-protocol.md`（v1.1）、`logging.md` |
 
 > 本文是"**怎么建**"的施工图：顺序、目录、批次、验收标准。
 > "**为什么这么设计**"在架构文档里，本文不重复。
@@ -19,7 +19,7 @@
 |---|---|
 | 施工顺序 | **先把 IPC 两端闭环，再做其余**：协议层 → IPC 库 → 客户端 IPC 策略 + 终端桥 → 两端联调 → 模拟器 → 通信进程的 MQTT/录制/UI；Qt 与视频放到 M0/M3 |
 | 批次 | **B0 ~ B5 + B2b + I0**；桥仓 D0–D5 是外部并行批次 |
-| 工期估算 | B0 0.5、B1 1.5、B5a 0.5、B2 1.5、B2b 1.5、I0 0.5–1、B3 1、B4 2.5、B5b 0.5（客户端合计 6–7 天；桥仓约 3 天，并行） |
+| 工期估算 | B0 0.5、B1 1.5、B5a 0.5、B2 1.5、B2b 1.5、I0 0.5–1、B3 1、B4 2.5（B4a 已完成，B4b 约 1–1.5）、B5b 0.5（客户端合计 6–7 天；桥仓约 3 天，并行） |
 | 优先目标 | **先**让 `ipc_probe` ↔ 终端桥跑通 75/50 Hz、重连、故障注入；**再**用模拟器跑通 MQTT 端到端并落出 `mqtt_up.pb.zst` / `mqtt_down.pb.zst` |
 | v1 明确不做 | 3D 地图、键鼠输入、多客户端、音频、云端 |
 
@@ -41,7 +41,7 @@ B0 骨架
         └─► （B3 的 MQTT 侧也可以只依赖 rm_proto，但 IPC 两端优先）
 ```
 
-> **当前优先**：B3 已完成；I0 的 Link/组件/launch 级已通过，`rmcs-runtime` 运行时仍挂起；当前推进 B4。桥仓不是本计划的批次，D0–D5 见桥仓 `docs/design.md`。
+> **当前优先**：B4a 已完成（node/MQTT/录制/sim-demo 全链路）；I0 的 Link/组件/launch 级已通过，`rmcs-runtime` 运行时仍挂起；当前推进 B4b（uilink + UI 指令/clientID）。桥仓不是本计划的批次，D0–D5 见桥仓 `docs/design.md`。
 
 **硬约束（每批都要守）**：
 
@@ -152,13 +152,14 @@ core + uilink + rm_proto ──► teleop_ui（M3，才拉 Qt / GStreamer）
 | 2 | topic 编号 | **上行 1–9、下行 10–32**（按整理稿顺序） | 本地概念，固定后录制/调试/UI 三处一致 |
 | 3 | protobuf 代码 | **构建时生成**，不提交生成物 | 避免与 `.proto` 不一致 |
 | 4 | 错误类型 | `tl::expected` **vendored 单头文件**（v1.3.1，CC0-1.0） | 容器没有代理时 FetchContent 会卡在 configure；vendor 可离线、可复现 |
-| 5 | 第三方库 | protobuf / spdlog / GTest / Paho **用系统包**；toml++ FetchContent | 24.04 仓库都有；toml++ 是轻量头文件库 |
-| 6 | MQTT | `MQTTAsync` | 75 Hz 单槽需要非阻塞发布 |
+| 5 | 第三方库 | protobuf / spdlog / zstd / toml++ / GTest / Paho **全部用发行版包** | 24.04 仓库都有；避免 FetchContent 在无网络/无代理时卡 configure |
+| 6 | MQTT | `MQTTAsync`（Paho 1.3.13） | 75 Hz 单槽需要非阻塞发布；Paho 1.3.13 不提供 `TCP_NODELAY`，真实链路 p99 超标时按 §8 逃生口切 `libmosquitto` |
 | 7 | 事件循环 | 裸 `epoll` + `eventfd` | 架构 §14.5 |
 | 8 | 日志 | spdlog（async，热路径禁日志） | 架构 §14.5 |
 | 9 | 代码组织 | **header-only**：一个组件 = 一个 `.hpp`，库做成 `INTERFACE` target；只有 `main.cpp`、测试文件、`protoc` 生成物是 `.cpp` | 便于阅读与跳转；避免声明/实现漂移 |
 | 10 | IPC 编解码 | **手写** `control_link.hpp` + `wire.hpp`，不依赖 protobuf；测试用 `ipc.pb` 的字节对照 | RMCS 镜像没有 protobuf 开发包；桥侧无法 `protoc` |
 | 11 | 终端桥 | **独立仓** `rmcs_terminal_bridge`（GPL-3.0-only）+ RMCS 子模块；vendor `libs/teleop_ipc` 快照（Apache-2.0，保留来源/许可证） | 桥不属于客户端仓；客户端只保留线格式契约 |
+| 12 | 录制格式 | `proto/record.proto` + 16 B 文件头（放在 zstd 流内）+ `u32` 长度分帧 | 文件本身是合法 zstd；M4 回放可复用同一 reader |
 
 ---
 
@@ -270,7 +271,7 @@ ctest -R 'frame|seqpacket|session|control_link|ipc_headers'
 >
 > 没有 `teleop-node` 时，`--dry-run` 用 `ipc-probe` 顶替节点的 IPC 侧、用 `mosquitto_pub` 发一条空 `CustomControl` 顶替“任意 MQTT 客户端”，因此 B3 可与 B4 解耦验收。
 
-### B4 通信进程（2.5 天）
+### B4 通信进程（B4a 完成，B4b 约 1–1.5 天）
 
 | 项 | 内容 |
 |---|---|
@@ -278,6 +279,19 @@ ctest -R 'frame|seqpacket|session|control_link|ipc_headers'
 | 交付物 | `src/mqtt/**`、`src/record/**`、`src/uilink/**`（server 侧）、`src/node/main.cpp`、`src/core/log.hpp`、`packaging/systemd/teleop-node.service`、`tests/integration/test_end_to_end.cpp`、`tests/integration/test_no_rmcs.cpp`（无 RMCS 启动 + 恢复）（`src/core`/`src/ipc` 已在 B2b 落地） |
 | 出口条件 | `sim-demo.sh` 起 mosquitto + 两个模拟器 + `teleop-node`，产出会话目录且含 `mqtt_up.pb.zst`、`mqtt_down.pb.zst`；单槽覆盖计数正确；`systemctl stop` 优雅退出；**无 RMCS 启动时 node 照常运行，RMCS 上线后自动恢复，不重启 node** |
 | 验收 | `ctest -R integration`；`zstd -d` 后能看到记录；日志符合 [`logging.md`](logging.md)，不逐帧打印 |
+
+#### B4b（B4 剩余部分，下一步）
+
+> B4a 已交付数据面；B4b 只补展示链路和运维收口，不改 IPC/MQTT 线格式。
+
+| 项 | 内容 |
+|---|---|
+| 目标 | `uilink` server + UI 指令/录制控制 + clientID 运行期修改 + systemd 实机验证 |
+| 交付物 | `proto/ui_link.proto` 按架构 §7.3 对齐；`src/uilink/{ui_link,ui_server}.hpp`；`src/node` 接入 UI 连接/数据/健康/cmd；`tests/unit/test_ui_server.cpp`；集成测试补 UI 客户端路径 |
+| 出口条件 | 单 UI：Hello/Ack、32 通道表、23 路数据、1 Hz Health、RecordState、7 条指令 + 限速/队列满/未连接的结果码；`SET_CLIENT_ID` 先自动停录并 finalize，再持久化、立即重建 MQTT 连接；非法 ID/持久化失败不切换；录制中不会混入两个身份；无 UI 时 MQTT/录制不受影响 |
+| 验收 | `ctest --preset dev` / `--preset ci` 全绿；`systemctl --user stop teleop-node` 退出码 0 且录制已 flush；手工 UI 客户端（测试内）能完成 hello→data→cmd→clientID 切换 |
+| 估时 | 约 1–1.5 天 |
+| 不做 | 录制滚动保留、真实桥 TestSource 冒烟（等 I0）、Qt 前端本体 |
 
 ### B5b GUI/GPU 容器（0.5 天，M0 之前做）
 
@@ -351,12 +365,12 @@ ls ~/.local/share/teleop/sessions/*/   # 应有 mqtt_up.pb.zst / mqtt_down.pb.zs
 | B2b 客户端 IPC | ✅ 完成 | 2026-11-21 | `src/core` + `IpClient` + `ipc-probe`；13 个客户端用例（握手/超时/版本/peercred/单槽/限速/`EAGAIN`/无桥退避）+ `test_core`；宿主 Debug/Release `-Werror` 全绿；Link/组件/launch 联调已过；I0 运行时见下一行 |
 | I0 两端联调 | ⏸ 挂起 | 2026-11-22 | Link/组件/launch 和 60 B/600 s 基线已过；runtime 因 RMCS 运行时控制、下游 CustomByteBlock 消费未完成而挂起；恢复后补 root/权限/restart/慢消费者/两端计数 |
 | B3 模拟器 | ✅ 完成 | 2026-11-29 | `teleop_sim`（75 Hz UpData / 1 Hz Health / 收 50 Hz DownData / 断连·慢读·停发注入）+ `referee_sim`（Paho `MQTTAsync`，23 路下行 85 msg/s、8 路上行解码计数）+ `sim-demo.sh --dry-run`；容器内 `dev`/`ci` 全绿，CI 增加 5 s dry-run；图传模拟推迟到 M0 |
-| B4 通信进程 | ⬜ 未开始 | — | **下一批**；复用 B2b 的 `ipc_client`，扩展 `sim-demo.sh` 全链路 |
+| B4 通信进程 | 🟡 进行中 | 2026-12-02 | **B4a 完成**：IPC ↔ MQTT ↔ 录制、clientID 热切换、`teleop-node`、`sim-demo.sh` 全链路、3 个集成测试；**B4b 未开始**（uilink、UI 指令/录制控制、systemd 实机验证） |
 | B5b GUI/GPU 容器 | ⬜ 未开始 | — | M0 之前做 |
 
 > 状态用 ⬜ 未开始 / 🟡 进行中 / ✅ 完成 / ⏸ 挂起 / ⛔ 受阻。每批完成后在此追加一行结论（做了什么、没做什么、遗留什么）。
 >
-> B2 的协议与范围已在 v1.3 定稿并落地（代码见 `libs/teleop_ipc`）；B2b 已完成；I0 的非 runtime 部分已通过。终端桥另见其独立仓的文档，不计入本表。B3 已完成，当前优先顺序：**B4**；I0 runtime 等外部依赖完成后再恢复。
+> B2 的协议与范围已在 v1.3 定稿并落地（代码见 `libs/teleop_ipc`）；B2b 已完成；I0 的非 runtime 部分已通过。终端桥另见其独立仓的文档，不计入本表。B3、B4a 已完成，当前优先顺序：**B4b**；I0 runtime 等外部依赖完成后再恢复。
 
 ### 9.1 延迟测量（2026-11-22）
 
@@ -410,6 +424,17 @@ RMCS 运行时控制负责人和下游 `CustomByteBlock` 消费组件尚未完�
 - B4 结束前用真实桥 `terminal_test.yaml` 做一次 TestSource 冒烟，不把 `teleop_sim` 当作真桥验收；
 - 外部依赖到位后恢复 I0 runtime，再进入生产验收。
 
+### 9.3 B4a 落地（2026-12-02）
+
+- `src/core`：`log.hpp`（spdlog async、`[ssss][LEVEL][MODULE]`）、`config.hpp`（TOML + clientID 状态文件）、`realtime_ns()`；
+- `src/mqtt`：`MqttClient`（单连接、23 路订阅、QoS0/1、退避、订阅恢复、clientID 重建）、`UpstreamQueue`（7 条指令 FIFO 32/限速）；
+- `src/record`：`proto/record.proto`、`Writer`/`Reader`（16 B 头在 zstd 流内、尾部截断容忍）、`Manifest`、`Recorder`（有界队列 + 写线程 + 会话目录）；
+- `src/node`：`teleop-node` 主循环（epoll + signalfd）、IPC↔MQTT↔录制组装、无 RMCS 退避恢复、`--duration`；
+- `scripts/sim-demo.sh`：默认全链路（broker + 两个模拟器 + node + 录制断言），保留 `--dry-run`；
+- 测试：`test_record`、`test_mqtt_client`、`integration_end_to_end`、`integration_no_rmcs`；`dev`/`ci` 18/18 全绿；CI 加 5 s 全链路；
+- 容器：`APT_MIRROR`（国内镜像）+ 代理透传 + oh-my-zsh 失败降级；
+- 未做：`uilink`/UI 指令、录制滚动保留、真实桥 TestSource 冒烟（等 I0）。
+
 ---
 
 ## 10. 变更记录
@@ -430,3 +455,5 @@ RMCS 运行时控制负责人和下游 `CustomByteBlock` 消费组件尚未完�
 | v1.11 | 2026-11-22 | 600 s 不绑核基线完成（00）：p50 0.137 ms、p99 0.282 ms、p99.9 0.452 ms、max 3.42 ms、>1 ms 12/44,925；120 s 结果一致；README/计划/报告同步 |
 | v1.12 | 2026-11-22 | 计划调整：I0 runtime / 桥 D5 因 RMCS 运行时控制和下游消费未完成而挂起；B3/B4 优先；保留 I0 恢复条件，并要求 B4 结束前用真实桥做 TestSource 冒烟 |
 | v1.13 | 2026-11-29 | **B3 落地**：`teleop_sim` + `referee_sim` + `sim-demo.sh --dry-run`；`referee_sim` 用 Paho `MQTTAsync`（同步 API 的 QoS1 publish 约 90 ms/条，会拖垮 50 Hz）；23 路下行 85 msg/s、8 路上行；base 镜像加 `libpaho-mqtt-dev`；CI 加 5 s dry-run；**B3 不做图传模拟**，推迟到 M0；架构文档上行口径 9→8 |
+
+| v1.14 | 2026-12-02 | **B4a 落地**：`teleop-node`（IPC/MQTT/录制）、`record.proto` + zstd 会话文件、clientID 热切换、`sim-demo.sh` 全链路、3 个集成测试、CI 全链路；依赖改为 spdlog/zstd/toml++ 系统包；B4b（uilink）未开始 |

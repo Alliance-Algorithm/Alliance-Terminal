@@ -108,7 +108,7 @@ Add client framework
 3. **不许自造 topic**：官方只有 32 个，多一个都不发。
 4. **单槽语义**：状态类覆盖，触发类走有界缓冲；不许出现无界队列。
 5. **丢弃必须计数**，计数要能被 UI 和录制看到。
-6. **前端只能发 7 条指令**：`MapClickCmd`、`AssemblyCommand`、`RobotPerformanceSelectionCommand`、`CommonCommand`、`RuneActivateCommand`、`DartCommand`、`SentryCtrlCommand`；其余通道一律拒绝。
+6. **前端只能发 7 条指令**：`MapClickCmd`、`AssemblyCommand`、`RobotPerformanceSelectionCommand`、`CommonCommand`、`RuneActivateCommand`、`DartCommand`、`SentryCtrlCommand`；其余 MQTT 通道一律拒绝。另允许 UI 修改全局 clientID（不是 MQTT topic），见架构 §7.7。
 7. **回放只读文件**，回放期间禁用发指令。
 8. **客户端不解 payload**：`UpData.payload` / `DownData.payload` 是官方 `CustomControl` / `CustomByteBlock` 的序列化字节；只有终端桥 `rmcs_terminal_bridge` 组/解，客户端只搬运。`libs/teleop_ipc` 不包含这两个官方消息的 codec。
 
@@ -165,8 +165,8 @@ Qt 相关目录（`src/ui`、`src/app`）允许使用 Qt 的异常、信号槽�
 | 1 | **依赖单向**，由 CMake target 强制：`core ← ipc/mqtt/record/uilink ← node`；`teleop_node` 的链接闭包里出现 Qt / GStreamer 即违规（CI 再 `grep` 兜底） |
 | 2 | **线程间交接只有两种**：单槽（最新值）或有界队列；无界队列禁止；每个丢弃点必须有计数器 |
 | 3 | **外部输入先验长度再解析**：IPC 帧 ≤ 64 KB、UDP 包 ≤ 1400 B、单帧 ≤ 4 MB；未知 topic / 未知字段忽略并计数，不许崩 |
-| 4 | **时钟统一** `core::Clock`；业务代码不许直接调 `clock_gettime`（回放和测试要能注入假时钟）。`CLOCK_REALTIME` 只用于墙钟映射 |
-| 5 | **配置启动读一次**；运行期只允许改日志级别和 UI 主题 |
+| 4 | **时钟统一** `core::now_ns` / `core::NowFn`；业务代码不许直接调 `clock_gettime`（回放和测试要能注入假时钟）。`CLOCK_REALTIME` 只用于墙钟映射 |
+| 5 | **配置启动读一次**；运行期只允许改日志级别、UI 主题，以及由 UI 显式修改并持久化到 `~/.local/state/teleop/client_id` 的 MQTT clientID（不重写 `node.toml`） |
 | 6 | **一个进程一个事件循环**；线程在启动阶段创建完，运行期不再新增；禁止 `detach` |
 | 7 | **实盘与回放共用 `DataSource`**；加数据源不改上层 |
 | 8 | **存储格式版本化**：`manifest.json` 带 `schema_version`，新版本必须能读旧会话（B4 落地） |
@@ -204,7 +204,8 @@ VS Code 用 `.devcontainer/devcontainer.json` 直接进容器（容器内用户 
 **宿主直编**（自己装好依赖时也行）：
 
 ```bash
-sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtest-dev
+sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtest-dev \
+    libpaho-mqtt-dev libspdlog-dev libzstd-dev libtomlplusplus-dev
 cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 ```
 

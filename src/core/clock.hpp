@@ -17,4 +17,14 @@ inline std::int64_t now_ns() noexcept {
          + static_cast<std::int64_t>(timestamp.tv_nsec);
 }
 
+// 墙钟：只用于 manifest 的时基映射和会话命名，不参与业务计时。
+inline std::int64_t realtime_ns() noexcept {
+    timespec timestamp{};
+    if (::clock_gettime(CLOCK_REALTIME, &timestamp) != 0) {
+        return 0;
+    }
+    return static_cast<std::int64_t>(timestamp.tv_sec) * 1'000'000'000
+         + static_cast<std::int64_t>(timestamp.tv_nsec);
+}
+
 } // namespace teleop::core

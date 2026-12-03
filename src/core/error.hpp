@@ -14,5 +14,6 @@ using Result = link::Result<T>;
 
 using link::error_code_name;
 using link::is_would_block;
+using link::make_error;
 
 } // namespace teleop::core

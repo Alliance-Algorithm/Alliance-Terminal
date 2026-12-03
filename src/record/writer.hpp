@@ -1,0 +1,207 @@
+#pragma once
+
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <span>
+#include <string>
+#include <unistd.h>
+#include <utility>
+
+#include <zstd.h>
+
+#include "core/error.hpp"
+#include "record.pb.h"
+#include "record/format.hpp"
+
+namespace teleop::record {
+
+// 单文件写入器：文件头 + 逐条 Record，zstd 流式压缩。
+// 非线程安全；由 recorder 的写线程独占。
+class Writer {
+public:
+    explicit Writer(std::string path)
+        : path_{std::move(path)} {}
+
+    ~Writer() { (void)close(); }
+
+    Writer(const Writer&) = delete;
+    Writer& operator=(const Writer&) = delete;
+    Writer(Writer&&) = delete;
+    Writer& operator=(Writer&&) = delete;
+
+    bool open() {
+        if (open_) {
+            return true;
+        }
+        fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd_ < 0) {
+            return false;
+        }
+        cctx_ = ZSTD_createCCtx();
+        if (cctx_ == nullptr) {
+            ::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        const auto level_result = ZSTD_CCtx_setParameter(cctx_, ZSTD_c_compressionLevel, 3);
+        if (ZSTD_isError(level_result) != 0) {
+            ZSTD_freeCCtx(cctx_);
+            cctx_ = nullptr;
+            ::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+
+        // 文件头也放进 zstd 流里：文件本身是合法 zstd，`zstd -dc` 可以直接解开。
+        const auto header = encode_file_header();
+        if (!compress(header.data(), header.size(), ZSTD_e_continue).has_value()) {
+            ZSTD_freeCCtx(cctx_);
+            cctx_ = nullptr;
+            ::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        open_ = true;
+        return true;
+    }
+
+    [[nodiscard]] bool is_open() const noexcept { return open_; }
+
+    [[nodiscard]] std::uint64_t records() const noexcept { return records_; }
+
+    [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
+
+    core::Result<void> write(const ::teleop::record::Record& record) {
+        if (!open_) {
+            return tl::make_unexpected(core::make_error(core::ErrorCode::Closed, "writer closed"));
+        }
+        std::string encoded;
+        if (!record.SerializeToString(&encoded)) {
+            return tl::make_unexpected(
+                core::make_error(core::ErrorCode::Protocol, "record serialize failed"));
+        }
+        if (encoded.size() > kMaxRecordBytes) {
+            return tl::make_unexpected(
+                core::make_error(core::ErrorCode::TooLarge, "record too large"));
+        }
+
+        std::string frame;
+        frame.resize(4 + encoded.size());
+        std::array<std::byte, 4> length{};
+        put_u32(length, 0, static_cast<std::uint32_t>(encoded.size()));
+        std::memcpy(frame.data(), length.data(), length.size());
+        std::memcpy(frame.data() + 4, encoded.data(), encoded.size());
+
+        auto result = compress(frame.data(), frame.size(), ZSTD_e_continue);
+        if (!result) {
+            return result;
+        }
+        bytes_ += frame.size();
+        ++records_;
+        ++since_flush_;
+        if (since_flush_ >= 64) {
+            return flush();
+        }
+        return {};
+    }
+
+    core::Result<void> flush() {
+        if (!open_) {
+            return tl::make_unexpected(core::make_error(core::ErrorCode::Closed, "writer closed"));
+        }
+        auto result = compress(nullptr, 0, ZSTD_e_flush);
+        if (result) {
+            since_flush_ = 0;
+            ++flushes_;
+        }
+        return result;
+    }
+
+    core::Result<void> close() {
+        if (!open_) {
+            if (fd_ >= 0) {
+                ::close(fd_);
+                fd_ = -1;
+            }
+            if (cctx_ != nullptr) {
+                ZSTD_freeCCtx(cctx_);
+                cctx_ = nullptr;
+            }
+            return {};
+        }
+        auto result = compress(nullptr, 0, ZSTD_e_end);
+        if (result) {
+            (void)::fsync(fd_);
+        }
+        ::close(fd_);
+        fd_ = -1;
+        if (cctx_ != nullptr) {
+            ZSTD_freeCCtx(cctx_);
+            cctx_ = nullptr;
+        }
+        open_ = false;
+        return result;
+    }
+
+private:
+    core::Result<void> write_all(std::span<const std::byte> data) {
+        std::size_t written = 0;
+        while (written < data.size()) {
+            const auto result = ::write(fd_, data.data() + written, data.size() - written);
+            if (result < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return tl::make_unexpected(
+                    core::make_error(core::ErrorCode::Io, "record write failed", errno));
+            }
+            if (result == 0) {
+                return tl::make_unexpected(
+                    core::make_error(core::ErrorCode::Io, "record write returned zero"));
+            }
+            written += static_cast<std::size_t>(result);
+        }
+        return {};
+    }
+
+    core::Result<void> compress(const void* data, std::size_t size, ZSTD_EndDirective mode) {
+        ZSTD_inBuffer input{data, size, 0};
+        for (;;) {
+            ZSTD_outBuffer output{out_.data(), out_.size(), 0};
+            const auto remaining = ZSTD_compressStream2(cctx_, &output, &input, mode);
+            if (ZSTD_isError(remaining) != 0) {
+                return tl::make_unexpected(
+                    core::make_error(core::ErrorCode::Io, "zstd compress failed"));
+            }
+            if (output.pos > 0) {
+                auto result = write_all(std::span<const std::byte>{
+                    reinterpret_cast<const std::byte*>(out_.data()), output.pos});
+                if (!result) {
+                    return result;
+                }
+            }
+            if (mode == ZSTD_e_continue && input.pos == input.size) {
+                return {};
+            }
+            if (remaining == 0) {
+                return {};
+            }
+        }
+    }
+
+    std::string path_;
+    int fd_{-1};
+    ZSTD_CCtx* cctx_{nullptr};
+    std::array<char, 64 * 1024> out_{};
+    std::uint64_t records_{0};
+    std::uint64_t bytes_{0};
+    std::uint64_t flushes_{0};
+    std::size_t since_flush_{0};
+    bool open_{false};
+};
+
+} // namespace teleop::record

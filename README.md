@@ -20,11 +20,12 @@ RoboMaster 自定义终端的操作端：把 RMCS 的控制数据经 MQTT 送进
 
 ## 当前进度
 
-- B0、B1、B5a、B2、B2b、B3 已完成；
-- B3 的 `teleop-sim`、`referee-sim` 与 `scripts/sim-demo.sh` 已可在容器里独立运行；
+- B0、B1、B5a、B2、B2b、B3、**B4a** 已完成；
+- `teleop-node` 已可运行：IPC ↔ MQTT ↔ 录制打通，`sim-demo.sh` 默认跑全链路；
+- B4b（`uilink` / 前端指令 / clientID UI 修改）未开始；
 - I0 的 Link、组件、`launch-rmcs` 级和 60 B/600 s 延迟基线已通过；
 - **I0 runtime / 桥 D5 因 RMCS 运行时控制和下游消费未完成而暂时挂起**；
-- 下一阶段推进 B4 `teleop-node`；
+- 下一阶段推进 B4b；
 - 当前延迟基线：不绑核 p50 0.137 ms、p99 0.282 ms、p99.9 0.452 ms；绑核会放大尾部；
 - B5b GUI/GPU 容器尚未开始；
 - 详细状态见[施工计划](docs/teleop-client-implementation-plan.md)，延迟结果见[延迟测试报告](docs/latency-test-report.md)。
@@ -84,9 +85,15 @@ Topic 固定 32 个（上行 1–9、下行 10–32），名字与官方协议�
 ./docker/build.sh dev
 ```
 
-构建默认走 host 网络，这样容器里的 `git` 能用宿主上的代理（`127.0.0.1:7890` 之类）。
-oh-my-zsh 的克隆顺序是 **GitHub → gitee 镜像**；两个都不通时构建会直接失败并提示，可用
-`OMZ_REPOS="https://..." ./docker/build.sh dev` 指定别的源。
+构建默认走 host 网络，这样容器里的 `git` 能用宿主上的代理（`127.0.0.1:7890` 之类）；
+`docker/build.sh` 会自动透传宿主已设置的 `http_proxy` / `https_proxy` / `no_proxy`。
+oh-my-zsh 的克隆顺序是 **GitHub → gitee 镜像**；两个都不通时只告警并退化为普通 zsh，不阻塞构建，
+可用 `OMZ_REPOS="https://..." ./docker/build.sh dev` 指定别的源。
+Ubuntu 官方源不通时用 `APT_MIRROR` 换成可达镜像（默认留空，即官方源）：
+
+```bash
+APT_MIRROR=http://mirrors.aliyun.com/ubuntu ./docker/build.sh dev
+```
 
 ### 日常：进容器
 
@@ -138,7 +145,7 @@ ln -sfn build/dev/compile_commands.json compile_commands.json
 不装 Docker 也能编，需要自己装依赖：
 
 ```bash
-sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtest-dev libpaho-mqtt-dev
+sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtest-dev libpaho-mqtt-dev libspdlog-dev libzstd-dev libtomlplusplus-dev
 
 cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 ```
@@ -153,11 +160,30 @@ cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 systemctl --user start teleop-node
 journalctl --user -u teleop-node -f
 
-# 前台调试
+# 前台调试（等前端/录制控制；需要 UI 时由 UI 发 START_RECORD）
 ./build/dev/src/node/teleop-node --config ~/.config/teleop/node.toml
 
-# 前端
+# 无 UI 自测：自动录制 10 s（需要终端桥或 teleop-sim）
+# 注意：/tmp/teleop-sim/control.sock 由 teleop-sim/真桥创建，node 不会创建它。
+./build/dev/src/node/teleop-node \
+    --socket /tmp/teleop-sim/control.sock \
+    --broker tcp://127.0.0.1:1883 \
+    --record-mode auto --duration 10
+
+# 前端（M3）
 ./build/dev/src/app/teleop-client
+```
+
+安装为 systemd 用户服务：
+
+```bash
+install -Dm755 build/dev/src/node/teleop-node ~/.local/bin/teleop-node
+install -Dm644 packaging/config/node.toml.example ~/.config/teleop/node.toml
+install -Dm644 packaging/systemd/teleop-node.service \
+    ~/.config/systemd/user/teleop-node.service
+systemctl --user daemon-reload
+systemctl --user enable --now teleop-node
+journalctl --user -u teleop-node -f
 ```
 
 | 项 | 路径 |
@@ -170,7 +196,7 @@ journalctl --user -u teleop-node -f
 
 ### IPC 探针
 
-B2b 的 `ipc-probe` 可以单独运行：没有 RMCS 时保持 `DISCONNECTED` 并按 100 ms→2 s 退避，不会阻塞或退出。当前还没有 `teleop-node`；B3 增加了 `teleop-sim` / `referee-sim`，`ipc-probe` 仍是唯一的 IPC 客户端。
+B2b 的 `ipc-probe` 可以单独运行：没有 RMCS 时保持 `DISCONNECTED` 并按 100 ms→2 s 退避，不会阻塞或退出。B4a 之后 `teleop-node` 是正式的 IPC 客户端；`ipc-probe` 仍保留作探针/故障注入。
 
 ```bash
 # 无 RMCS 自测：正常跑完并打印连接尝试/退避/最后错误
@@ -213,7 +239,10 @@ python3 -m venv ~/.venvs/teleop-plot
 > 镜像需要先重建一次（base 新增 `libpaho-mqtt-dev`）：`./docker/build.sh dev`。
 
 ```bash
-# 一键 dry-run：起 mosquitto + referee-sim + teleop-sim + ipc-probe，并断言计数
+# 一键全链路：mosquitto + referee-sim + teleop-sim + teleop-node，并断言录制文件与计数
+./docker/dev-shell.sh -- bash -lc './scripts/sim-demo.sh --duration 10'
+
+# B3 dry-run：ipc-probe 顶替 node，不起录制
 ./docker/dev-shell.sh -- bash -lc './scripts/sim-demo.sh --dry-run --duration 10'
 
 # 单独跑：先起本地 broker
@@ -237,9 +266,10 @@ mosquitto -c docker/mosquitto.conf &
 proto/      官方协议的转录实现（Apache-2.0）
 libs/       可复用头文件库：rm_proto、teleop_ipc（Apache-2.0）
 src/        通信进程与前端（GPL-3.0-or-later）
-tools/      IPC 探针、延迟绘图与模拟器：ipc_probe、plot_latency、teleop_sim、referee_sim（Apache-2.0）
+tools/      IPC 探针、延迟绘图、模拟器与录制检查：ipc_probe、plot_latency、teleop_sim、referee_sim、record_dump（Apache-2.0）
 tests/      单元 / 集成 / fuzz
 docker/     开发容器
+packaging/  systemd unit 与配置示例
 docs/       设计文档
 ```
 

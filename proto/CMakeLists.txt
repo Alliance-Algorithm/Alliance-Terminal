@@ -13,6 +13,7 @@ set(_proto_files
     rm/terminal.proto
     ipc.proto
     ui_link.proto
+    record.proto
 )
 
 set(_generated_sources)
