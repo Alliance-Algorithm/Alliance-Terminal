@@ -18,12 +18,16 @@ RoboMaster 自定义终端的操作端：把 RMCS 的控制数据经 MQTT 送进
 - **单槽**：状态类数据只保留最新一份，拥塞时覆盖而不是排队。
 - **隔离**：前端崩溃不影响控制转发与数据录制；通信进程崩溃由 systemd 拉起。
 
+链路优先级：**RMCS 上行 > UI 指令（QoS1，连接期间至少一次）> UI 展示（可丢）**；MQTT→RMCS 控制下行不经过 UI 队列。
+
 ## 当前进度
 
-- B0、B1、B5a、B2、B2b 已完成；
+- B0、B1、B5a、B2、B2b、B3、**B4a、B4b** 已完成；
+- `teleop-node` 已可运行：IPC ↔ MQTT ↔ 录制 + 单 UI 展示/控制链路打通，`sim-demo.sh` 默认跑全链路；
+- `uilink` 已可用：23 路下行、1 Hz 健康、录制启停、7 条指令、clientID 运行期修改；
 - I0 的 Link、组件、`launch-rmcs` 级和 60 B/600 s 延迟基线已通过；
 - **I0 runtime / 桥 D5 因 RMCS 运行时控制和下游消费未完成而暂时挂起**；
-- 下一阶段优先推进 B3 模拟器、B4 `teleop-node`；
+- 下一阶段 B5b GUI/GPU 容器与 M0 视频 spike；
 - 当前延迟基线：不绑核 p50 0.137 ms、p99 0.282 ms、p99.9 0.452 ms；绑核会放大尾部；
 - B5b GUI/GPU 容器尚未开始；
 - 详细状态见[施工计划](docs/teleop-client-implementation-plan.md)，延迟结果见[延迟测试报告](docs/latency-test-report.md)。
@@ -83,9 +87,15 @@ Topic 固定 32 个（上行 1–9、下行 10–32），名字与官方协议�
 ./docker/build.sh dev
 ```
 
-构建默认走 host 网络，这样容器里的 `git` 能用宿主上的代理（`127.0.0.1:7890` 之类）。
-oh-my-zsh 的克隆顺序是 **GitHub → gitee 镜像**；两个都不通时构建会直接失败并提示，可用
-`OMZ_REPOS="https://..." ./docker/build.sh dev` 指定别的源。
+构建默认走 host 网络，这样容器里的 `git` 能用宿主上的代理（`127.0.0.1:7890` 之类）；
+`docker/build.sh` 会自动透传宿主已设置的 `http_proxy` / `https_proxy` / `no_proxy`。
+oh-my-zsh 的克隆顺序是 **GitHub → gitee 镜像**；两个都不通时只告警并退化为普通 zsh，不阻塞构建，
+可用 `OMZ_REPOS="https://..." ./docker/build.sh dev` 指定别的源。
+Ubuntu 官方源不通时用 `APT_MIRROR` 换成可达镜像（默认留空，即官方源）：
+
+```bash
+APT_MIRROR=http://mirrors.aliyun.com/ubuntu ./docker/build.sh dev
+```
 
 ### 日常：进容器
 
@@ -137,7 +147,7 @@ ln -sfn build/dev/compile_commands.json compile_commands.json
 不装 Docker 也能编，需要自己装依赖：
 
 ```bash
-sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtest-dev
+sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtest-dev libpaho-mqtt-dev libspdlog-dev libzstd-dev libtomlplusplus-dev mosquitto mosquitto-clients
 
 cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 ```
@@ -152,11 +162,33 @@ cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 systemctl --user start teleop-node
 journalctl --user -u teleop-node -f
 
-# 前台调试
+# 前台调试：监听 ui.sock；record.mode=ui 时由前端发 START_RECORD
 ./build/dev/src/node/teleop-node --config ~/.config/teleop/node.toml
 
-# 前端
+# UI 链路自测（无 Qt 前端；测试内起 broker/referee-sim/node）
+ctest --test-dir build/dev -R integration_ui_link --output-on-failure
+
+# 无 UI 自测：自动录制 10 s（需要终端桥或 teleop-sim）
+# 注意：/tmp/teleop-sim/control.sock 由 teleop-sim/真桥创建，node 不会创建它。
+./build/dev/src/node/teleop-node \
+    --socket /tmp/teleop-sim/control.sock \
+    --broker tcp://127.0.0.1:1883 \
+    --record-mode auto --duration 10
+
+# 前端（M3）
 ./build/dev/src/app/teleop-client
+```
+
+安装为 systemd 用户服务：
+
+```bash
+install -Dm755 build/dev/src/node/teleop-node ~/.local/bin/teleop-node
+install -Dm644 packaging/config/node.toml.example ~/.config/teleop/node.toml
+install -Dm644 packaging/systemd/teleop-node.service \
+    ~/.config/systemd/user/teleop-node.service
+systemctl --user daemon-reload
+systemctl --user enable --now teleop-node
+journalctl --user -u teleop-node -f
 ```
 
 | 项 | 路径 |
@@ -169,7 +201,7 @@ journalctl --user -u teleop-node -f
 
 ### IPC 探针
 
-B2b 的 `ipc-probe` 可以单独运行：没有 RMCS 时保持 `DISCONNECTED` 并按 100 ms→2 s 退避，不会阻塞或退出。当前还没有 `teleop-node`，`ipc-probe` 是唯一可运行的客户端端点。
+B2b 的 `ipc-probe` 可以单独运行：没有 RMCS 时保持 `DISCONNECTED` 并按 100 ms→2 s 退避，不会阻塞或退出。B4a 之后 `teleop-node` 是正式的 IPC 客户端；`ipc-probe` 仍保留作探针/故障注入。
 
 ```bash
 # 无 RMCS 自测：正常跑完并打印连接尝试/退避/最后错误
@@ -205,15 +237,44 @@ python3 -m venv ~/.venvs/teleop-plot
 > `--latency` 是桥发送→客户端接收的单向延迟；`--rtt` 从 `queue_down` 起算，包含客户端下行节拍和桥的 50/75 Hz 调度。
 > `--record` 会为每个 `UpData` 写一行 CSV，并自动生成同名 `.meta.json`；`--record-meta PATH` 可覆盖 metadata 路径。
 
+### 模拟器（B3）
+
+`teleop-sim` 冒充终端桥（UDS server），`referee-sim` 冒充裁判系统（MQTT client）。两者都不依赖 `teleop-node`，B3 用 `ipc-probe` 和 `mosquitto_pub` 替身验收。
+
+> 镜像需要先重建一次（base 新增 `libpaho-mqtt-dev`）：`./docker/build.sh dev`。
+
+```bash
+# 一键全链路：mosquitto + referee-sim + teleop-sim + teleop-node，并断言录制文件与计数
+./docker/dev-shell.sh -- bash -lc './scripts/sim-demo.sh --duration 10'
+
+# B3 dry-run：ipc-probe 顶替 node，不起录制
+./docker/dev-shell.sh -- bash -lc './scripts/sim-demo.sh --dry-run --duration 10'
+
+# 单独跑：先起本地 broker
+mosquitto -c docker/mosquitto.conf &
+./build/dev/tools/referee_sim/referee-sim --duration 10
+
+# 假终端桥 + 现有 probe（75 Hz 上行 / 50 Hz 下行）
+./build/dev/tools/teleop_sim/teleop-sim --socket /tmp/teleop-sim/control.sock --duration 10 &
+./build/dev/tools/ipc_probe/ipc-probe --socket /tmp/teleop-sim/control.sock \
+    --duration 10 --down-hz 50 --stats
+
+# 故障注入：每 3 s 断开一次，probe 应自动重连
+./build/dev/tools/teleop_sim/teleop-sim --socket /tmp/teleop-sim/control.sock --drop-every 3
+```
+
+> B3 不做图传模拟；UDP 3334 的假图传留到 M0/B5b 的前端视频联调。`referee-sim` 用 Paho `MQTTAsync` 发 23 路下行、收 8 路上行（v1 不实现 `KeyboardMouseControl`）。
+
 ## 目录
 
 ```
 proto/      官方协议的转录实现（Apache-2.0）
 libs/       可复用头文件库：rm_proto、teleop_ipc（Apache-2.0）
 src/        通信进程与前端（GPL-3.0-or-later）
-tools/      IPC 探针、延迟绘图与模拟器：ipc_probe、plot_latency、teleop_sim、referee_sim（Apache-2.0）
+tools/      IPC 探针、延迟绘图、模拟器与录制检查：ipc_probe、plot_latency、teleop_sim、referee_sim、record_dump（Apache-2.0）
 tests/      单元 / 集成 / fuzz
 docker/     开发容器
+packaging/  systemd unit 与配置示例
 docs/       设计文档
 ```
 
@@ -228,6 +289,7 @@ docs/       设计文档
 | [延迟测试报告](docs/latency-test-report.md) | 测量口径、工具、01–06 绑核对比与结论 |
 | [IPC 协议](docs/ipc-protocol.md) | 控制链路帧格式、payload 边界、终端桥契约、rmcs-runtime 部署 |
 | [施工计划](docs/teleop-client-implementation-plan.md) | 批次划分、目录、验收标准与进度追踪 |
+| [PR #2 审查修复记录](docs/coderabbit-pr2-fixes.md) | CodeRabbit 必须项修复、可选项保留原因与验证边界 |
 | [AI 助手约定](Agent.md) | 提交格式、header-only、注释规则、代码与架构约束 |
 
 ## 许可证

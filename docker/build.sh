@@ -18,6 +18,15 @@ build_args=(--build-arg "BASE_IMAGE=${base_image}")
 if [ -n "${OMZ_REPOS:-}" ]; then
     build_args+=(--build-arg "OMZ_REPOS=${OMZ_REPOS}")
 fi
+if [ -n "${APT_MIRROR:-}" ]; then
+    build_args+=(--build-arg "APT_MIRROR=${APT_MIRROR}")
+fi
+# 宿主有代理时透传给构建容器（apt / git 用），否则构建里访问 GitHub 会超时。
+for proxy_var in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; do
+    if [ -n "${!proxy_var:-}" ]; then
+        build_args+=(--build-arg "${proxy_var}=${!proxy_var}")
+    fi
+done
 
 docker build \
     "${build_args[@]}" \

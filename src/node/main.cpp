@@ -1,0 +1,304 @@
+#include <cerrno>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "core/clock.hpp"
+#include "core/config.hpp"
+#include "core/error.hpp"
+#include "core/log.hpp"
+#include "node/node.hpp"
+
+namespace {
+
+namespace core = teleop::core;
+
+struct CliOptions {
+    std::string config_path;
+    std::optional<std::string> socket_path;
+    std::optional<std::string> ui_socket_path;
+    std::optional<std::string> broker;
+    std::optional<std::string> client_id;
+    std::optional<std::string> session_root;
+    std::optional<std::string> record_mode;
+    std::optional<std::string> log_level;
+    std::optional<int> allowed_peer_uid;
+    int duration_s{0};
+    bool help{false};
+    bool version{false};
+};
+
+void print_usage(const char* argv0) {
+    std::printf(
+        "Usage: %s [options]\n"
+        "\n"
+        "  --config PATH          TOML config (default: $XDG_CONFIG_HOME/teleop/node.toml)\n"
+        "  --socket PATH          RMCS control socket\n"
+        "  --ui-socket PATH       UI display/control socket\n"
+        "  --broker URI           MQTT broker (default: tcp://192.168.12.1:3333)\n"
+        "  --client-id ID         1..20 chars [A-Za-z0-9_-]\n"
+        "  --session-root DIR     session root (default: ~/.local/share/teleop/sessions)\n"
+        "  --record-mode MODE     off | ui | auto (default: ui)\n"
+        "  --allowed-peer-uid N   expected control-socket uid, -1 disables\n"
+        "  --log-level LEVEL      debug | info | warn | error\n"
+        "  --duration SEC         stop after SEC seconds, 0 = until signal\n"
+        "  --version              print version\n"
+        "  --help                 show this help\n",
+        argv0);
+}
+
+bool parse_int(const char* text, int& out) {
+    if (text == nullptr || *text == '\0') {
+        return false;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const long value = std::strtol(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || value < -1'000'000 || value > 1'000'000) {
+        return false;
+    }
+    out = static_cast<int>(value);
+    return true;
+}
+
+bool next_value(int& index, int argc, char** argv, std::string& out) {
+    if (index + 1 >= argc) {
+        return false;
+    }
+    ++index;
+    out = argv[index];
+    return true;
+}
+
+bool parse_args(int argc, char** argv, CliOptions& options, std::string& error) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg{argv[i]};
+        std::string value;
+        if (arg == "--help" || arg == "-h") {
+            options.help = true;
+        } else if (arg == "--version") {
+            options.version = true;
+        } else if (arg == "--config") {
+            if (!next_value(i, argc, argv, options.config_path)) {
+                error = "--config needs a value";
+                return false;
+            }
+        } else if (arg == "--socket") {
+            if (!next_value(i, argc, argv, value)) {
+                error = "--socket needs a value";
+                return false;
+            }
+            options.socket_path = value;
+        } else if (arg == "--ui-socket") {
+            if (!next_value(i, argc, argv, value)) {
+                error = "--ui-socket needs a value";
+                return false;
+            }
+            options.ui_socket_path = value;
+        } else if (arg == "--broker") {
+            if (!next_value(i, argc, argv, value)) {
+                error = "--broker needs a value";
+                return false;
+            }
+            options.broker = value;
+        } else if (arg == "--client-id") {
+            if (!next_value(i, argc, argv, value)) {
+                error = "--client-id needs a value";
+                return false;
+            }
+            options.client_id = value;
+        } else if (arg == "--session-root") {
+            if (!next_value(i, argc, argv, value)) {
+                error = "--session-root needs a value";
+                return false;
+            }
+            options.session_root = value;
+        } else if (arg == "--record-mode") {
+            if (!next_value(i, argc, argv, value)) {
+                error = "--record-mode needs a value";
+                return false;
+            }
+            options.record_mode = value;
+        } else if (arg == "--log-level") {
+            if (!next_value(i, argc, argv, value)) {
+                error = "--log-level needs a value";
+                return false;
+            }
+            options.log_level = value;
+        } else if (arg == "--allowed-peer-uid") {
+            if (!next_value(i, argc, argv, value)) {
+                error = "--allowed-peer-uid needs a value";
+                return false;
+            }
+            int uid = 0;
+            if (!parse_int(value.c_str(), uid) || uid < -1) {
+                error = "invalid --allowed-peer-uid";
+                return false;
+            }
+            options.allowed_peer_uid = uid;
+        } else if (arg == "--duration") {
+            if (!next_value(i, argc, argv, value)) {
+                error = "--duration needs a value";
+                return false;
+            }
+            int duration = 0;
+            if (!parse_int(value.c_str(), duration) || duration < 0) {
+                error = "invalid --duration";
+                return false;
+            }
+            options.duration_s = duration;
+        } else {
+            error = "unknown option: " + std::string{arg};
+            return false;
+        }
+    }
+    return true;
+}
+
+void make_run_dirs(const core::DefaultPaths& paths) {
+    std::error_code ec;
+    const std::filesystem::path run = std::filesystem::path{paths.state_dir} / "run";
+    const std::filesystem::path rmcs = run / "rmcs";
+    std::filesystem::create_directories(run, ec);
+    if (!ec) {
+        (void)::chmod(run.c_str(), 0700);
+    }
+    ec.clear();
+    std::filesystem::create_directories(rmcs, ec);
+    if (!ec) {
+        (void)::chmod(rmcs.c_str(), 0700);
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    (void)::signal(SIGPIPE, SIG_IGN);
+
+    CliOptions cli{};
+    std::string parse_error;
+    if (!parse_args(argc, argv, cli, parse_error)) {
+        std::fprintf(stderr, "%s\n", parse_error.c_str());
+        print_usage(argv[0]);
+        return 2;
+    }
+    if (cli.help) {
+        print_usage(argv[0]);
+        return 0;
+    }
+    if (cli.version) {
+        std::printf("teleop-node %s\n", teleop::node::kNodeVersion.data());
+        return 0;
+    }
+
+    // 必须在创建任何线程（spdlog / recorder / Paho）之前屏蔽，signalfd 才能收到。
+    sigset_t signal_mask{};
+    ::sigemptyset(&signal_mask);
+    ::sigaddset(&signal_mask, SIGINT);
+    ::sigaddset(&signal_mask, SIGTERM);
+    if (::sigprocmask(SIG_BLOCK, &signal_mask, nullptr) != 0) {
+        std::fprintf(stderr, "sigprocmask failed: %s\n", std::strerror(errno));
+        return 2;
+    }
+
+    if (!core::init_logging(core::LogLevel::Info)) {
+        std::fprintf(stderr, "log init failed\n");
+        return 1;
+    }
+
+    auto shutdown = [](int code) {
+        core::shutdown_logging();
+        return code;
+    };
+
+    try {
+        const auto paths = core::default_paths();
+        const std::string config_path =
+            cli.config_path.empty() ? paths.config_file : cli.config_path;
+
+        std::string detail;
+        auto loaded = core::load_config_file(config_path, paths, &detail, cli.config_path.empty());
+        if (!loaded) {
+            core::log_error(core::kLogConfig, "load failed path={} reason={}", config_path, detail);
+            return shutdown(2);
+        }
+        core::NodeConfig config = std::move(*loaded);
+
+        auto persisted = core::load_persisted_client_id(paths.client_id_file);
+        if (!persisted) {
+            core::log_warn(
+                core::kLogConfig, "client_id state read failed reason={}",
+                core::error_code_name(persisted.error().code));
+        } else if (persisted->has_value()) {
+            config.mqtt.client_id = **persisted;
+        }
+
+        if (cli.socket_path.has_value()) {
+            config.ipc.socket_path = *cli.socket_path;
+        }
+        if (cli.ui_socket_path.has_value()) {
+            config.ui.socket_path = *cli.ui_socket_path;
+        }
+        if (cli.broker.has_value()) {
+            config.mqtt.broker = *cli.broker;
+        }
+        if (cli.client_id.has_value()) {
+            if (!core::valid_client_id(*cli.client_id)) {
+                core::log_error(core::kLogConfig, "invalid --client-id");
+                return shutdown(2);
+            }
+            config.mqtt.client_id = *cli.client_id;
+        }
+        if (cli.session_root.has_value()) {
+            config.record.session_root = *cli.session_root;
+        }
+        if (cli.record_mode.has_value()) {
+            const auto mode = core::parse_record_mode(*cli.record_mode);
+            if (!mode) {
+                core::log_error(core::kLogConfig, "invalid --record-mode");
+                return shutdown(2);
+            }
+            config.record.mode = *mode;
+        }
+        if (cli.log_level.has_value()) {
+            config.log.level = *cli.log_level;
+        }
+        if (cli.allowed_peer_uid.has_value()) {
+            config.ipc.allowed_peer_uid = *cli.allowed_peer_uid;
+        }
+
+        auto level = core::parse_log_level(config.log.level);
+        if (!level) {
+            core::log_warn(
+                core::kLogConfig, "unknown log level={} fallback=info", config.log.level);
+            level = core::LogLevel::Info;
+        }
+        core::set_log_level(*level);
+
+        make_run_dirs(paths);
+        core::log_info(
+            core::kLogConfig, "config path={} source={}", config_path,
+            cli.config_path.empty() ? "default_or_state" : "cli");
+
+        auto node = std::make_unique<teleop::node::Node>(std::move(config), cli.duration_s);
+        const int result = node->run();
+        node.reset();
+        return shutdown(result);
+    } catch (const std::exception& error) {
+        core::log_error(core::kLogNode, "fatal exception={}", error.what());
+        return shutdown(1);
+    }
+}

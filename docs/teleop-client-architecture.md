@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v1.8 |
+| 文档版本 | v1.13 |
 | 状态 | **架构封板**（第 19 节仅剩外部对接信息，不阻塞实现） |
-| 日期 | 2026-11-21 |
+| 日期 | 2026-12-04 |
 | 目标平台 | Linux x86_64 桌面（笔记本 / NUC），X11 与 Wayland |
 | 项目性质 | 非商业，开源交流 |
 | 变更方式 | 标注 **【定稿】** 的条目为已决策；变更需新增 ADR（`docs/adr/NNNN-*.md`） |
@@ -338,17 +338,17 @@ ipc_client ──▶ CustomControl ──┬──▶ mqtt_tx（单槽）──�
 
 | 进程 | 线程 | 调度 | 备注 |
 |---|---|---|---|
-| 通信 | `ipc` | 默认 | 单线程：连接/握手/收/发/健康；MQTT 侧经单槽/有界队列交互 |
-| 通信 | `mqtt_io` | 默认 | Paho 自管 |
-| 通信 | `mqtt_pub` | 默认 | 单槽 |
+| 通信 | main/epoll | 默认 | 唯一碰 `Session`/`IpClient` 的线程：IPC 收发、MQTT 发布、UI server、健康/日志 |
+| 通信 | Paho 内部 | 默认 | 只做下行回调、连接状态；写入 recorder 队列 / UI 单槽 |
 | 通信 | `recorder` | 默认/低 | 有界 2 s，满则丢录制 |
-| 通信 | `ui_server` | 默认 | 每订阅者单槽 |
 | 前端 | `udp_rx` | 默认 | `recvmmsg` |
 | 前端 | `reassemble` | 默认 | 与 `udp_rx` 同线程 |
 | 前端 | `video_dec` | 默认 | GStreamer 自管 |
 | 前端 | UI 主线程 | 默认 | 60 Hz，只读快照 |
 
 **默认不做实时化**。`SCHED_FIFO`、绑核、`mlockall` 均为"实测超标再开"。
+
+> B4a 实际采用 **3 线程**（main/epoll + Paho 内部 + recorder），不单独设 `ipc`/`mqtt_pub` 线程：IPC 与 MQTT 发布都在主循环，少两次线程交接；`Session` 仍只由主线程访问。
 
 > `teleop_ipc::link::Session` **非线程安全**：`send`/`recv` 必须同一线程。不要为收/发各开线程；B4 若把 IPC 并入 epoll 主循环，也必须保证只有一个线程碰 `Session`。
 
@@ -679,6 +679,8 @@ CONNECTING ──connect──▶ HANDSHAKE ──HELLO/HELLO_ACK──▶ ACTIV
 
 > 原 v1.3 的"数据连接 + 命令连接"双连接设计作废：QoS 改为**按消息类型**在单连接上分别设置。
 
+> **Paho 1.3.13 的限制**：它不暴露 `TCP_NODELAY` 接口，源码里也不设置。B4a 先用 Paho 测量真实链路 publish p99；若 Nagle/延迟 ACK 导致尾部超标，按施工计划 §8 的逃生口切 `libmosquitto`（只动 `src/mqtt`）。
+
 ### 6.3 上行
 
 | topic | 频率 | QoS | 队列 | 说明 |
@@ -732,7 +734,7 @@ CONNECTING ──connect──▶ HANDSHAKE ──HELLO/HELLO_ACK──▶ ACTIV
 
 ### 7.1 选型
 
-`AF_UNIX` + `SOCK_SEQPACKET`；通信进程 listen `~/.local/state/teleop/run/ui.sock`；复用同一套 32 字节帧头。
+`AF_UNIX` + `SOCK_SEQPACKET`；通信进程 listen `~/.local/state/teleop/run/ui.sock`；复用同一套 32 字节帧头。通信进程只接受**一个前端连接**（单 UI、单 clientID），规则见 §7.4。
 
 ### 7.2 消息类型
 
@@ -748,84 +750,139 @@ CONNECTING ──connect──▶ HANDSHAKE ──HELLO/HELLO_ACK──▶ ACTIV
 
 > 展示链路与控制链路共用帧头和 1/2 号握手语义；3 以上各自解析，数字重叠不冲突（不同 socket）。
 
-### 7.3 协议（`proto/ui_link.proto`）
+### 7.3 协议（`proto/ui_link.proto`，B4b 定稿）
+
+> 下面是 B4b 已落地的契约；`proto/ui_link.proto` 与本段同步。
 
 ```protobuf
 message UiHello {
-  uint32 proto_version  = 1;
-  string ui_version     = 2;
-}
-
-message UiHelloAck {
-  uint32 proto_version = 1;
-  uint64 capabilities    = 2;
-  repeated ChannelDef channels = 3;   // 32 个固定 topic 的编号/名字/QoS
-  UiRecordState record  = 4;
-  string protocol_rev   = 5;          // 官方协议版本
+  uint32 proto_version = 1;   // 必须为 1
+  string ui_version    = 2;
 }
 
 message ChannelDef {
   uint32 id       = 1;   // 1..32
   string topic    = 2;   // 官方 topic 名
   uint32 qos      = 3;   // 0 或 1
-  bool   sendable = 4;   // 是否允许前端发（只有 7 条指令为 true）
+  bool   sendable = 4;   // 3..9
+  bool   downlink = 5;   // 10..32
+}
+
+message UiHelloAck {
+  uint32 proto_version = 1;
+  uint64 capabilities  = 2;
+  repeated ChannelDef channels = 3;
+  UiRecordState record = 4;
+  string protocol_rev  = 5;
+  string client_id     = 6;   // 当前 MQTT clientID
 }
 
 message UiData {
-  uint32 channel          = 1;
-  uint64 seq              = 2;
-  int64  t_recv_ns        = 3;
-  uint64 drops_since_last = 4;   // ★ 仅本地可见，不上 MQTT
-  bytes  payload          = 5;   // 原样字节
+  uint32 channel          = 1;   // 10..32
+  uint64 seq              = 2;   // 每连接/每通道，从 1 递增
+  int64  t_recv_ns        = 3;   // node 收到 MQTT 的时刻
+  uint64 drops_since_last = 4;   // 上次该通道成功发送后的丢弃数
+  bytes  payload          = 5;   // 官方 protobuf 原样字节
 }
 
 message UiHealth {
   bool   ipc_connected    = 1;
   bool   mqtt_connected   = 2;
-  uint32 ui_queue_depth   = 3;
-  uint64 dropped_total    = 4;
-  uint32 mqtt_blocked_ms  = 5;
-  uint32 latency_p50_us   = 6;
+  uint32 ui_queue_depth   = 3;   // 0..23
+  uint64 dropped_total    = 4;   // 各丢弃点计数之和
+  uint32 mqtt_blocked_ms  = 5;   // 上次 health 以来 publish 调用最长耗时
+  uint32 latency_p50_us   = 6;   // CustomControl：t_src_ns → publish 返回
   uint32 latency_p99_us   = 7;
-  uint64 last_data_age_ms = 8;
+  uint64 last_data_age_ms = 8;   // 距最近任一 ch 下行；从未收到为 0
+  string client_id        = 9;
+  uint32 mqtt_reconnects  = 10;
+  uint64 ipc_rx_gaps      = 11;
+  uint32 ipc_reconnects   = 12;
+  uint32 record_queue_depth = 13;
+  uint64 record_dropped   = 14;
+  uint64 ui_tx_dropped    = 15;
 }
 
 message UiRecordState {
+  // starting/stopping 期间也保持 true，finalize 完成才变 false；
+  // UI 看到 false 后重发 START 一定不会撞上 still-stopping。
   bool   active      = 1;
-  string session_dir = 2;
+  string session_dir = 2;   // 停止后保留最后一次目录
+  uint32 error       = 3;   // 0=none 1=open 2=write 3=disk_full 4=permission
 }
 
 message UiCmd {
   uint32 corr    = 1;
-  uint32 op      = 2;   // 1=START_RECORD 2=STOP_RECORD 3=PUBLISH 4=RELOAD_UI
-  uint32 channel = 3;   // op=3 时必填，必须是 sendable 通道
-  bytes  payload = 4;   // op=3 时为 protobuf 序列化字节
+  uint32 op      = 2;   // 1 START 2 STOP 3 PUBLISH 4 RELOAD_UI(保留) 5 SET_CLIENT_ID
+  uint32 channel = 3;   // op=3 使用
+  bytes  payload = 4;   // op=3 官方字节；op=5 = UiSetClientId
 }
 
 message UiCmdAck {
   uint32 corr   = 1;
-  uint32 result = 2;   // 0=成功 1=队列满 2=通道不可发 3=MQTT 未连
+  uint32 result = 2;   // 0..8，9 保留
+}
+
+message UiSetClientId {
+  string client_id = 1;
 }
 ```
 
-### 7.4 单槽与背压
+**capabilities**
 
-通信进程给**每个订阅者**维护一个单槽：`send` 返回 `EAGAIN` 就丢弃并计数，**绝不停下读 IPC**。
+| 位 | 含义 |
+|---:|---|
+| 0 | `UI_DATA` |
+| 1 | `UI_HEALTH` |
+| 2 | 录制控制（START/STOP + RECORD_STATE）；`record.mode=off` 时不置位 |
+| 3 | `PUBLISH`（7 条指令） |
+| 4 | `SET_CLIENT_ID` |
 
-前端侧读法：一直读到 `EAGAIN`，只保留每个 channel 的最后一帧。
+**`UiCmdAck.result`**
 
-> **UI 打开一个慢速调试面板，不能拖慢控制路径。**
+| 值 | 含义 |
+|---:|---|
+| 0 | 成功 / 已入队 / 已受理 |
+| 1 | 指令队列满 |
+| 2 | 通道不可发 |
+| 3 | MQTT 未连接 |
+| 4 | 被限速丢弃 |
+| 5 | 非法请求（未知 op / payload 非法） |
+| 6 | 录制错误（`mode=off`、打开/写盘失败、停录失败） |
+| 7 | clientID 非法 |
+| 8 | ACK 前内部错误（持久化失败、切换准备失败）；切换进入 `WaitingRetire` 后拒绝 `PUBLISH` 也返回 8 |
+| 9 | 保留（B4b 的“自动停录”不拒绝录制中的修改） |
+
+### 7.4 单槽与背压（单 UI）
+
+**通信进程只服务一个前端连接**：
+
+- 同一时间最多一个 active；active 存在时新连接 accept 后立即关闭并 WARN，**不接管**；
+- 旧前端卡死时由人手动退出；节点检测到 EOF/错误才释放 active；
+- 握手期最多一个 pending；pending 超时 2 s；新连接在 active 或 pending 存在时都拒绝。
+
+数据保持**每通道一个单槽**（不是每订阅者）：
+
+- 主循环 drain 23 个通道，每通道发最新一帧；`send` 返回 `EAGAIN` 就丢弃并计数，绝不停下读 IPC；
+- `seq` 只在成功发送时递增；重连归零；
+- `drops_since_last` = 距上次成功发送该通道期间“被覆盖 + EAGAIN”的帧数；
+- `ui_queue_depth` 为当前未发送单槽数（0..23）；
+- 没有 UI 连接时不缓存，连上后从下一帧开始。
+
+> UI 打开一个慢速调试面板，不能拖慢控制路径。
 
 ### 7.5 前端能发什么
 
 ```
-前端面板 ──UI_CMD{op=PUBLISH, channel, payload}──▶ 通信进程 ──▶ MQTT
-前端面板 ──UI_CMD{START_RECORD|STOP_RECORD}──────▶ 通信进程 ──▶ 录制器
+前端 ──UI_CMD{PUBLISH, channel, payload}────▶ 通信进程 ──▶ MQTT
+前端 ──UI_CMD{START_RECORD|STOP_RECORD}─────▶ 通信进程 ──▶ 录制器
+前端 ──UI_CMD{SET_CLIENT_ID, UiSetClientId}─▶ 通信进程 ──▶ 状态文件 + MQTT 重连
 ```
 
-- **只允许发 7 条指令**（`sendable = true`），其余通道一律拒绝（`result = 2`）；
-- 录制状态由**通信进程**持有；**前端崩溃不停止录制**（只有显式 `STOP_RECORD` 才停）；
-- 前端重启后从 `UI_HELLO_ACK.record` 得知当前会话，接着录新分段；
+- **PUBLISH 只允许 7 条指令**（`sendable=true`），其余通道返回 `2`；节点不解 payload，只搬字节；
+- PUBLISH 的 ack `0` 表示**已入队**，不表示 MQTT 已送达；每条 ≤10 Hz，`MapClickCmd` 默认 500 ms（配置可 3000 ms），超限返回 `4`；
+- START/STOP 的 ack `0` 表示已受理，最终结果看 `UI_RECORD_STATE`；`record.mode=off` 时 START 返回 `6`；
+- `RELOAD_UI` 是前端本地操作，节点返回 `5`；
 - **`UI_CMD` 永远不会被转发到 IPC 控制链路**——协议里没有这条路。
 
 > **已知取舍**：前端因此必须认识官方协议（自己序列化这 7 条、反序列化 23 条下行）。代价换来的是"桥可以长期不重启、不随 UI 改动而更新"。
@@ -835,11 +892,33 @@ message UiCmdAck {
 | 情况 | 客户端行为 |
 |---|---|
 | 未知 protobuf 字段 | 忽略，继续工作 |
-| 未知 `channel` | 照常转发到 MQTT；UI 显示"未配置通道" |
+| 未知 `channel`（`PUBLISH`） | 拒绝，`result = 2`；未知下行 topic 不订阅并计数 |
 | 未知消息类型 | 跳过并计数，不断连 |
 | 对端不发某类消息 | 正常工作，不等待 |
 | 主版本不兼容 | **拒绝连接**并明确告警（唯一 fail-fast 点） |
 | 帧超长/字段异常 | 上限保护，超限断开并计数 |
+
+### 7.7 clientID 运行期修改（B4b）
+
+- 只有一个 node、一个 UI，**全局只有一个 clientID**；UI 改的是这个全局值，不是 per-client 身份；
+- 状态文件 `~/.local/state/teleop/client_id`（一行 UTF-8，0600，原子写）；优先级：
+  `--client-id`（本次运行） > 状态文件 > `node.toml` > `"1"`；
+- 校验：node 接受 1–20 字节 `[A-Za-z0-9_-]`，非法返回 `7`；UI 侧建议只允许数字机器人 ID；
+- 修改流程（**立即生效，不重启 node**）：
+  1. 校验新 ID；同值直接 ack `0`，不重连；
+  2. 先原子写状态文件；写失败返回 `8`，**录制继续**，不切换；
+  3. 若正在录制：记录 `client_id_changed` marker（payload=新 ID），**自动停止并 finalize 当前会话**；停录失败返回 `6`，回滚状态文件，不切换；
+  4. 断开旧 MQTT、重建 Paho 句柄（clientID 创建时固定）、重连并重新订阅；
+  5. ack `0`（已受理）；切到新 ID 时立即补发 `UI_HEALTH.client_id=新值, mqtt_connected=false`，连上后变 `true`；
+- 录制中改 ID 不会把两个机器人身份写进同一会话；切换后不自动重开录制，由 UI 再发 START_RECORD；
+- MQTT 当前断开时：直接更新，下次连接使用新 ID；
+- 录制中修改时 ack 延迟到 finalize/持久化完成（主循环状态机，不阻塞 IPC/MQTT）；切换期间拒绝 START 和 PUBLISH；
+- ack `0` 只表示切换已受理；旧 Paho 句柄彻底销毁前 node 保持 `WaitingRetire`，仍拒绝 START/PUBLISH，避免旧连接的下行写进新身份会话；
+- 回滚恢复状态文件**原内容/原本不存在**，不是本次运行时的旧 ID；进程在停录/切换完成前收到 SIGTERM 时，未 ack 的 pending 切换回滚、不应用新 ID；
+- 回滚是**尽力而为**：恢复写入失败时 `revert_persisted_client_id()` 记录 `client id state restore failed` 并丢弃备份；当前进程仍用旧 ID，但下次不带 `--client-id` 启动可能读取已写入的新 ID。重启前应检查 `~/.local/state/teleop/client_id`（或 `XDG_STATE_HOME` 对应路径）和该日志；
+- **ACK 前**持久化/切换准备失败返回 `8`；**ACK 后**的 MQTT 重建/重连失败不再改变 ack 结果，靠 `UI_HEALTH.mqtt_connected=false` 和日志暴露，节点继续退避重试。
+
+> 这条是 `Agent.md` §6 #5「配置启动读一次」的明确例外：只允许 UI 修改并持久化 clientID，不重写 `node.toml`。
 
 ---
 
@@ -959,7 +1038,7 @@ UDP socket（SO_RCVBUF 8 MB）→ recvmmsg 批量收（64 包/次）→ 重组�
 ### 9.1 跨进程约定（用文件系统，不用 IPC）
 
 ```
-session_YYYYMMDD_HHMMSS/
+YYYYMMDD_HHMMSS/
   manifest.json          ← 通信进程写（时基、32 topic 表、官方协议版本、会话元信息）
   mqtt_up.pb.zst         ← 通信进程：实际发出的上行消息
   mqtt_down.pb.zst       ← 通信进程：实际收到的下行消息
@@ -988,9 +1067,10 @@ session_YYYYMMDD_HHMMSS/
 **记录格式**（`mqtt_up.pb.zst` / `mqtt_down.pb.zst`）：
 
 ```
-每条记录 = u32 长度 + Record{ int64 t_mono_ns; uint32 topic_id; uint32 direction; bytes payload; }
+16 B 文件头（magic/version/header_bytes/flags）放在 zstd 流最前面
+每条记录 = u32 小端长度 + Record{ t_mono_ns, topic_id, direction, payload, marker }
 zstd 每 100 ms 或每 64 条 flush 一次
-读取时遇到尾部截断，直接丢弃该条
+整个文件是合法 zstd；读取时遇到尾部截断，丢弃该条及之后
 ```
 
 `segments.jsonl` 每段一行：
@@ -1227,7 +1307,7 @@ teleop-client/
 │  └─ uilink/  # 展示链路 client
 ├─ assets/                     # Git LFS
 ├─ tools/teleop_sim/           # Apache-2.0，终端桥参考实现 + 故障注入
-├─ tools/referee_sim/          # Apache-2.0，假裁判系统：发 23 条下行 / 收 9 条上行 / 假图传
+├─ tools/referee_sim/          # Apache-2.0，假裁判系统：发 23 条下行 / 收 8 条上行（图传模拟后续）
 ├─ tests/  unit / integration / fuzz
 ├─ docs/   architecture.md  ipc-protocol.md  adr/
 └─ packaging/ appimage/ deb/ docker-dev/
@@ -1404,7 +1484,7 @@ DCO（不用 CLA）；SPDX 头 + `REUSE.toml`；README 双语；`ipc-protocol.md
 ### 16.5 为"交流"必须有的三样
 
 1. **`teleop_sim`**：终端桥的参考实现（75 Hz 快照、下行数据块、故障注入），Apache-2.0；
-2. **`referee_sim`**：假裁判系统（发 23 条下行、收 9 条上行、假图传），Apache-2.0；
+2. **`referee_sim`**：假裁判系统（发 23 条下行、收 8 条上行；假图传后续补），Apache-2.0；
 3. **样例会话**：`--replay sample_session/` 一条命令即可看完整效果。
 
 ```bash
@@ -1506,3 +1586,8 @@ DCO（不用 CLA）；SPDX 头 + `REUSE.toml`；README 双语；`ipc-protocol.md
 | **v1.6** | **2026-11-20** | **IPC 与终端桥定稿**：AT-Bridge 更名 `rmcs_terminal_bridge`；帧头全大端、双版本号、每端 session/seq、65536/65504 上限；payload 三层边界（数据段/官方 envelope/IPC envelope），客户端不解 payload；展示链路消息号 1–7；`rmcs-runtime` 部署（0666 + allowed_uid 1000 + 节点 allowed_peer_uid 0）；新增 `docs/ipc-protocol.md` |
 | **v1.7** | **2026-11-20** | **实现前收口**：`DOWN_DATA` 的“可靠”限定为 SEQPACKET 传输层，应用层 `EAGAIN` 丢弃并计数；IPC 改为单线程（`Session` 非线程安全）；明确无 RMCS 时通信进程独立运行（`DISCONNECTED` + 退避，MQTT/录制/UI 照常）；补失败分类（可恢复 / LOST / FATAL）与健康超时只置状态 |
 | **v1.8** | **2026-11-21** | **日志规范**：正式日志统一 `[时间][类别][模块]详情`（如 `[0001][INFO][UDS] ...`）；只记状态/重试/周期摘要/错误，不逐帧；新增 [`logging.md`](logging.md)；`ipc-probe --stats` 保留为诊断输出 |
+| v1.9 | 2026-11-29 | `referee_sim` 上行口径 9→8（v1 不实现 `KeyboardMouseControl`）；假图传从 B3 推迟到 M0/B5b |
+| v1.10 | 2026-12-02 | **B4a 回填**：线程表改为 main/epoll + Paho 内部 + recorder 三线程；会话目录去掉 `session_` 前缀（与施工计划一致）；录制文件头移入 zstd 流，文件本身是合法 zstd；记录 Paho 1.3.13 无 `TCP_NODELAY` 的偏差与逃生口 |
+| v1.11 | 2026-12-03 | **B4b 回填**：`ui_link.proto` 定稿；`UiHealth` 增加 `ipc_reconnects/record_queue_depth/record_dropped/ui_tx_dropped`；`UiRecordState.active` 在 starting/stopping 期间保持 true；`SET_CLIENT_ID` 改为先持久化、再停录（失败回滚），延迟 ack |
+| v1.12 | 2026-12-04 | **PR #2 审查回填**：`SET_CLIENT_ID` result 8 限定为 ACK 前持久化/准备失败；ACK 后重连失败走 health/日志；旧 Paho 句柄退役前保持 `WaitingRetire`，拒绝 START/PUBLISH；状态文件失败回滚原内容/不存在状态；UI 可靠 ACK/RecordState 走有界队列，UI 数据在控制队列清空前不发 |
+| v1.13 | 2026-12-04 | **PR #2 第二轮审查回填**：manifest 区分未替换/已替换未同步；reader 保留 zstd 帧结束状态；Recorder 在 Error 下拒绝重复 STOP；Paho 销毁后台化并门控重连；MQTT 改逐主题订阅消除 `qosList` 长度依赖；补充回滚失败为尽力而为的语义 |

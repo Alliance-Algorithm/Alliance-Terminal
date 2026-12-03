@@ -21,4 +21,8 @@ jobs:
             --volume "$PWD:$PWD" \
             --workdir "$PWD" \
             teleop-ci:24.04 \
-            bash -lc 'cmake --preset ci && cmake --build --preset ci -j"$(nproc)" && ctest --preset ci'
+            bash -lc 'cmake --preset ci \
+              && cmake --build --preset ci -j"$(nproc)" \
+              && ctest --preset ci \
+              && bash scripts/sim-demo.sh --dry-run --duration 5 --build-dir build/ci \
+              && bash scripts/sim-demo.sh --duration 5 --build-dir build/ci'

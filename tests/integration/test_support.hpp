@@ -1,0 +1,279 @@
+#pragma once
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <system_error>
+#include <vector>
+
+namespace teleop::test {
+
+// 测试里不用固定 sleep：poll(nullptr, 0, ms) 只用来让出 CPU 等进程就绪。
+inline void wait_ms(int milliseconds) { (void)::poll(nullptr, 0, milliseconds); }
+
+inline std::int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+inline void stop_process(pid_t pid, int grace_ms = 1000) {
+    if (pid <= 0) {
+        return;
+    }
+    (void)::kill(pid, SIGTERM);
+    const auto deadline = now_ns() + static_cast<std::int64_t>(grace_ms) * 1'000'000;
+    while (now_ns() < deadline) {
+        int status = 0;
+        const pid_t result = ::waitpid(pid, &status, WNOHANG);
+        if (result == pid) {
+            return;
+        }
+        if (result < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return;
+        }
+        wait_ms(5);
+    }
+    (void)::kill(pid, SIGKILL);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
+
+inline int free_tcp_port() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return 0;
+    }
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof address) != 0) {
+        ::close(fd);
+        return 0;
+    }
+    socklen_t length = sizeof address;
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+        ::close(fd);
+        return 0;
+    }
+    ::close(fd);
+    return static_cast<int>(ntohs(address.sin_port));
+}
+
+inline bool tcp_port_open(int port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(static_cast<std::uint16_t>(port));
+    const bool open =
+        ::connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof address) == 0;
+    ::close(fd);
+    return open;
+}
+
+inline bool wait_for_tcp_port(int port, int timeout_ms) {
+    const auto deadline = now_ns() + static_cast<std::int64_t>(timeout_ms) * 1'000'000;
+    while (now_ns() < deadline) {
+        if (tcp_port_open(port)) {
+            return true;
+        }
+        wait_ms(10);
+    }
+    return false;
+}
+
+class Child {
+public:
+    Child() = default;
+
+    ~Child() { stop(); }
+
+    Child(const Child&) = delete;
+    Child& operator=(const Child&) = delete;
+
+    bool start(
+        const std::string& executable, const std::vector<std::string>& args,
+        const std::filesystem::path& log_path) {
+        stop();
+        pid_ = ::fork();
+        if (pid_ < 0) {
+            return false;
+        }
+        if (pid_ == 0) {
+            const int log_fd =
+                ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (log_fd >= 0) {
+                (void)::dup2(log_fd, STDOUT_FILENO);
+                (void)::dup2(log_fd, STDERR_FILENO);
+            }
+            std::vector<std::string> storage;
+            storage.reserve(args.size() + 1);
+            storage.push_back(executable);
+            storage.insert(storage.end(), args.begin(), args.end());
+            std::vector<char*> argv;
+            argv.reserve(storage.size() + 1);
+            for (auto& arg : storage) {
+                argv.push_back(arg.data());
+            }
+            argv.push_back(nullptr);
+            ::execv(executable.c_str(), argv.data());
+            ::_exit(127);
+        }
+        return true;
+    }
+
+    bool wait(int timeout_ms, int& status) {
+        if (pid_ <= 0) {
+            return true;
+        }
+        const auto deadline = now_ns() + static_cast<std::int64_t>(timeout_ms) * 1'000'000;
+        while (now_ns() < deadline) {
+            const pid_t result = ::waitpid(pid_, &status, WNOHANG);
+            if (result == pid_) {
+                pid_ = -1;
+                return true;
+            }
+            if (result < 0) {
+                pid_ = -1;
+                return true;
+            }
+            wait_ms(5);
+        }
+        return false;
+    }
+
+    void stop() {
+        stop_process(pid_);
+        pid_ = -1;
+    }
+
+    [[nodiscard]] pid_t pid() const { return pid_; }
+
+private:
+    pid_t pid_{-1};
+};
+
+inline std::string read_file(const std::filesystem::path& path) {
+    std::ifstream input{path};
+    if (!input) {
+        return {};
+    }
+    std::string text;
+    text.assign(std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{});
+    return text;
+}
+
+class TempDir {
+public:
+    TempDir() {
+        static int counter = 0;
+        path_ = std::filesystem::temp_directory_path()
+              / ("teleop-test-" + std::to_string(::getpid()) + "-" + std::to_string(counter++));
+        std::filesystem::create_directories(path_);
+    }
+
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const { return path_; }
+
+private:
+    std::filesystem::path path_;
+};
+
+// 起一个临时 mosquitto；没有安装 mosquitto 时 start() 返回 false，调用方跳过测试。
+class Broker {
+public:
+    Broker() = default;
+
+    ~Broker() { stop(); }
+
+    Broker(const Broker&) = delete;
+    Broker& operator=(const Broker&) = delete;
+
+    bool start() {
+        if (pid_ > 0) {
+            return true;
+        }
+        port_ = free_tcp_port();
+        if (port_ <= 0) {
+            return false;
+        }
+
+        const auto config_path = dir_.path() / "mosquitto.conf";
+        const auto log_path = dir_.path() / "mosquitto.log";
+        {
+            std::ofstream config{config_path};
+            config << "listener " << port_ << " 127.0.0.1\n"
+                   << "allow_anonymous true\n"
+                   << "persistence false\n"
+                   << "log_dest stdout\n";
+        }
+
+        pid_ = ::fork();
+        if (pid_ < 0) {
+            return false;
+        }
+        if (pid_ == 0) {
+            const int log_fd =
+                ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (log_fd >= 0) {
+                (void)::dup2(log_fd, STDOUT_FILENO);
+                (void)::dup2(log_fd, STDERR_FILENO);
+            }
+            ::execlp(
+                "mosquitto", "mosquitto", "-c", config_path.c_str(), static_cast<char*>(nullptr));
+            ::_exit(127);
+        }
+
+        if (!wait_for_tcp_port(port_, 5000)) {
+            stop();
+            return false;
+        }
+        return true;
+    }
+
+    void stop() {
+        stop_process(pid_);
+        pid_ = -1;
+    }
+
+    [[nodiscard]] int port() const { return port_; }
+
+    [[nodiscard]] std::string uri() const { return "tcp://127.0.0.1:" + std::to_string(port_); }
+
+private:
+    int port_{0};
+    pid_t pid_{-1};
+    TempDir dir_{};
+};
+
+} // namespace teleop::test
