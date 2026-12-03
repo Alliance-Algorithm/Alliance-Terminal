@@ -147,7 +147,7 @@ ln -sfn build/dev/compile_commands.json compile_commands.json
 不装 Docker 也能编，需要自己装依赖：
 
 ```bash
-sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtest-dev libpaho-mqtt-dev libspdlog-dev libzstd-dev libtomlplusplus-dev
+sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtest-dev libpaho-mqtt-dev libspdlog-dev libzstd-dev libtomlplusplus-dev mosquitto mosquitto-clients
 
 cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 ```
@@ -289,6 +289,7 @@ docs/       设计文档
 | [延迟测试报告](docs/latency-test-report.md) | 测量口径、工具、01–06 绑核对比与结论 |
 | [IPC 协议](docs/ipc-protocol.md) | 控制链路帧格式、payload 边界、终端桥契约、rmcs-runtime 部署 |
 | [施工计划](docs/teleop-client-implementation-plan.md) | 批次划分、目录、验收标准与进度追踪 |
+| [PR #2 审查修复记录](docs/coderabbit-pr2-fixes.md) | CodeRabbit 必须项修复、可选项保留原因与验证边界 |
 | [AI 助手约定](Agent.md) | 提交格式、header-only、注释规则、代码与架构约束 |
 
 ## 许可证

@@ -131,6 +131,77 @@ TEST(Record, ToleratesTruncatedTail) {
     EXPECT_LT(result->records.size(), 20U);
 }
 
+TEST(Record, ReadsPastOutputBufferBoundary) {
+    TempDir temp;
+    const auto path = (temp.path() / "mqtt_up.pb.zst").string();
+
+    record::Writer writer{path};
+    ASSERT_TRUE(writer.open());
+    for (int i = 0; i < 200; ++i) {
+        ASSERT_TRUE(writer.write(make_record(i, 2, record::DIRECTION_UP, std::string(2048, 'x')))
+                        .has_value());
+    }
+    ASSERT_TRUE(writer.close().has_value());
+
+    auto result = record::read_records(path);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_FALSE(result->truncated);
+    EXPECT_EQ(result->records.size(), 200U);
+}
+
+TEST(Record, FinalManifestFailureReportsError) {
+    TempDir temp;
+    record::Recorder recorder;
+
+    record::RecorderStartConfig config{};
+    config.session_root = temp.path().string();
+    config.node_version = "test";
+    config.client_id = "1";
+    config.protocol_rev = "test-rev";
+    config.now_mono_ns = 1'000'000'000;
+    config.now_realtime_ns = 1'700'000'000'000'000'000;
+    config.flush_interval_ms = 20;
+    config.manifest_interval_ms = 1000;
+    config.queue_capacity = 32;
+    config.topics.push_back(record::TopicEntry{2, "CustomControl", "up", 0});
+
+    ASSERT_TRUE(recorder.start(config));
+    ASSERT_TRUE(recorder.wait_for(record::RecorderState::Active, 3000));
+    const auto snapshot = recorder.snapshot();
+    ASSERT_FALSE(snapshot.session_dir.empty());
+    ASSERT_TRUE(std::filesystem::create_directory(snapshot.session_dir + "/manifest.json.tmp"));
+
+    recorder.stop();
+    ASSERT_TRUE(recorder.wait_for(record::RecorderState::Error, 3000));
+    EXPECT_EQ(recorder.snapshot().error_code, record::RecorderErrorCode::Write);
+}
+
+TEST(Record, PeriodicManifestFailureStopsSession) {
+    TempDir temp;
+    record::Recorder recorder;
+
+    record::RecorderStartConfig config{};
+    config.session_root = temp.path().string();
+    config.node_version = "test";
+    config.client_id = "1";
+    config.protocol_rev = "test-rev";
+    config.now_mono_ns = 1'000'000'000;
+    config.now_realtime_ns = 1'700'000'000'000'000'000;
+    config.flush_interval_ms = 20;
+    config.manifest_interval_ms = 1000;
+    config.queue_capacity = 32;
+    config.topics.push_back(record::TopicEntry{2, "CustomControl", "up", 0});
+
+    ASSERT_TRUE(recorder.start(config));
+    ASSERT_TRUE(recorder.wait_for(record::RecorderState::Active, 3000));
+    const auto snapshot = recorder.snapshot();
+    ASSERT_FALSE(snapshot.session_dir.empty());
+    ASSERT_TRUE(std::filesystem::create_directory(snapshot.session_dir + "/manifest.json.tmp"));
+
+    ASSERT_TRUE(recorder.wait_for(record::RecorderState::Error, 4000));
+    EXPECT_EQ(recorder.snapshot().error_code, record::RecorderErrorCode::Write);
+}
+
 TEST(Record, RejectsInvalidHeader) {
     TempDir temp;
     const auto path = temp.path() / "bad.pb.zst";
@@ -238,4 +309,22 @@ TEST(Record, RecorderWritesSessionAndFinalizesManifest) {
     EXPECT_EQ(recorder.stats().up_records, 1U);
     EXPECT_EQ(recorder.stats().down_records, 1U);
     EXPECT_EQ(recorder.stats().markers, 2U);
+
+    ASSERT_TRUE(recorder.start(config));
+    ASSERT_TRUE(recorder.wait_for(record::RecorderState::Active, 3000));
+    recorder.enqueue(record::DIRECTION_UP, 2, 400, payload);
+    recorder.stop();
+    ASSERT_TRUE(recorder.wait_for(record::RecorderState::Inactive, 3000));
+
+    const auto second = recorder.snapshot();
+    ASSERT_FALSE(second.session_dir.empty());
+    EXPECT_NE(second.session_dir, snapshot.session_dir);
+
+    std::ifstream second_manifest{second.session_dir + "/manifest.json"};
+    ASSERT_TRUE(second_manifest.good());
+    const std::string second_text{
+        std::istreambuf_iterator<char>{second_manifest}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(second_text.find("\"up_records\": 1"), std::string::npos);
+    EXPECT_NE(second_text.find("\"down_records\": 0"), std::string::npos);
+    EXPECT_EQ(recorder.stats().up_records, 2U);
 }

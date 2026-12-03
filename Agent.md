@@ -205,7 +205,7 @@ VS Code 用 `.devcontainer/devcontainer.json` 直接进容器（容器内用户 
 
 ```bash
 sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtest-dev \
-    libpaho-mqtt-dev libspdlog-dev libzstd-dev libtomlplusplus-dev
+    libpaho-mqtt-dev libspdlog-dev libzstd-dev libtomlplusplus-dev mosquitto mosquitto-clients
 cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 ```
 

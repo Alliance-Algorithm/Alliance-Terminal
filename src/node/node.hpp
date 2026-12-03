@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -97,6 +98,7 @@ private:
     enum class ClientIdSwitch : std::uint8_t {
         Idle,
         StoppingRecord,
+        WaitingRetire,
     };
 
     static mqtt::TopicNames build_topic_names();
@@ -156,9 +158,10 @@ private:
     std::size_t latency_pos_{0};
 
     ClientIdSwitch client_id_switch_{ClientIdSwitch::Idle};
-    std::string previous_client_id_;
     std::string pending_client_id_;
     std::int64_t client_id_switch_deadline_ns_{0};
+    std::uint64_t retire_generation_{0};
+    std::optional<core::TextFileSnapshot> persisted_backup_;
 
     std::atomic<std::uint64_t> up_published_{0};
     std::atomic<std::uint64_t> up_publish_failures_{0};
@@ -342,9 +345,14 @@ inline void Node::handle_ipc_ups() {
 }
 
 inline void Node::handle_upstream(std::int64_t now_ns) {
+    (void)now_ns;
     upstream_.set_connected(mqtt_.connected());
     mqtt::Command command;
-    while (upstream_.try_take(command, now_ns)) {
+    for (;;) {
+        const auto t_take_ns = core::now_ns();
+        if (!upstream_.try_take(command, t_take_ns)) {
+            break;
+        }
         const auto payload = std::span<const std::byte>{command.payload.data(), command.size};
         const auto t_begin_ns = core::now_ns();
         const bool published = mqtt_.publish(command.topic_id, payload, 1);
@@ -355,7 +363,7 @@ inline void Node::handle_upstream(std::int64_t now_ns) {
             continue;
         }
         ++ui_commands_sent_;
-        recorder_.enqueue(record::DIRECTION_UP, command.topic_id, now_ns, payload);
+        recorder_.enqueue(record::DIRECTION_UP, command.topic_id, t_take_ns, payload);
     }
 }
 
@@ -571,15 +579,24 @@ inline ui::CommandReply Node::on_set_client_id(std::string_view client_id, std::
         return ui::reply(ui::CommandResult::Internal);
     }
 
+    auto backup = core::snapshot_text_file(config_.client_id_file);
+    if (!backup) {
+        log_error(
+            kLogConfig, "client id state snapshot failed reason={}",
+            core::error_code_name(backup.error().code));
+        return ui::reply(ui::CommandResult::Internal);
+    }
+    persisted_backup_ = std::move(*backup);
+
     auto saved = core::save_persisted_client_id(config_.client_id_file, client_id);
     if (!saved) {
+        persisted_backup_.reset();
         log_error(
             kLogConfig, "client id persist failed reason={}",
             core::error_code_name(saved.error().code));
         return ui::reply(ui::CommandResult::Internal);
     }
 
-    previous_client_id_ = config_.mqtt.client_id;
     pending_client_id_.assign(client_id.begin(), client_id.end());
 
     const auto snapshot = recorder_.snapshot();
@@ -599,14 +616,13 @@ inline ui::CommandReply Node::on_set_client_id(std::string_view client_id, std::
         return ui::deferred_reply();
     }
 
+    retire_generation_ = mqtt_.generation();
     if (!apply_client_id(pending_client_id_, now_ns)) {
         revert_persisted_client_id();
-        previous_client_id_.clear();
-        pending_client_id_.clear();
+        finish_client_id_switch(ui::CommandResult::Internal);
         return ui::reply(ui::CommandResult::Internal);
     }
-    previous_client_id_.clear();
-    pending_client_id_.clear();
+    finish_client_id_switch(ui::CommandResult::Ok);
     return ui::reply(ui::CommandResult::Ok);
 }
 
@@ -615,8 +631,17 @@ inline void Node::handle_client_id_switch(std::int64_t now_ns) {
         return;
     }
 
+    if (client_id_switch_ == ClientIdSwitch::WaitingRetire) {
+        if (mqtt_.generation() != retire_generation_) {
+            client_id_switch_ = ClientIdSwitch::Idle;
+            log_info(kLogMqtt, "old mqtt handle retired generation={}", retire_generation_);
+        }
+        return;
+    }
+
     const auto snapshot = recorder_.snapshot();
     if (snapshot.state == record::RecorderState::Inactive) {
+        retire_generation_ = mqtt_.generation();
         if (apply_client_id(pending_client_id_, now_ns)) {
             finish_client_id_switch(ui::CommandResult::Ok);
         } else {
@@ -654,22 +679,24 @@ inline bool Node::apply_client_id(const std::string& client_id, std::int64_t now
 }
 
 inline void Node::revert_persisted_client_id() {
-    if (previous_client_id_.empty() || config_.client_id_file.empty()) {
+    if (!persisted_backup_) {
         return;
     }
-    auto result = core::save_persisted_client_id(config_.client_id_file, previous_client_id_);
+    auto result = core::restore_text_file(config_.client_id_file, *persisted_backup_);
+    persisted_backup_.reset();
     if (!result) {
         log_error(
-            kLogConfig, "client id revert failed reason={}",
+            kLogConfig, "client id state restore failed reason={}",
             core::error_code_name(result.error().code));
     }
 }
 
 inline void Node::finish_client_id_switch(ui::CommandResult result) {
-    client_id_switch_ = ClientIdSwitch::Idle;
+    client_id_switch_ =
+        result == ui::CommandResult::Ok ? ClientIdSwitch::WaitingRetire : ClientIdSwitch::Idle;
     client_id_switch_deadline_ns_ = 0;
-    previous_client_id_.clear();
     pending_client_id_.clear();
+    persisted_backup_.reset();
     ui_.finish_deferred_ack(result);
 }
 
@@ -773,6 +800,7 @@ inline int Node::run() {
     last_summary_ns_ = start_ns;
     last_ipc_active_ = ipc_.state() == ipc::IpClient::State::Active;
     last_mqtt_connected_ = mqtt_.connected();
+    int exit_code = 0;
 
     while (!stop_) {
         const auto now_ns = core::now_ns();
@@ -802,6 +830,7 @@ inline int Node::run() {
                 continue;
             }
             log_error(kLogNode, "epoll_wait failed errno={}", errno);
+            exit_code = 1;
             break;
         }
         for (int i = 0; i < ready; ++i) {
@@ -818,11 +847,18 @@ inline int Node::run() {
     }
 
     shutdown_recording();
+    if (client_id_switch_ == ClientIdSwitch::StoppingRecord) {
+        log_warn(kLogUi, "aborting pending client id switch on shutdown");
+        revert_persisted_client_id();
+        pending_client_id_.clear();
+        client_id_switch_ = ClientIdSwitch::Idle;
+        client_id_switch_deadline_ns_ = 0;
+    }
     log_summary(core::now_ns());
     log_info(
         kLogNode, "stop up_tx={} up_fail={} down_rx={}", up_published_.load(),
         up_publish_failures_.load(), down_messages_.load());
-    return 0;
+    return exit_code;
 }
 
 } // namespace teleop::node

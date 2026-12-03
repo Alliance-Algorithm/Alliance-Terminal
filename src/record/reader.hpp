@@ -65,8 +65,9 @@ inline core::Result<ReadResult> read_records(std::string_view path) {
             break;
         }
         ZSTD_inBuffer in{in_buffer.data(), static_cast<std::size_t>(read), 0};
-        while (in.pos < in.size) {
+        for (;;) {
             ZSTD_outBuffer out{out_buffer.data(), out_buffer.size(), 0};
+            const auto input_before = in.pos;
             const auto remaining = ZSTD_decompressStream(stream, &out, &in);
             if (ZSTD_isError(remaining) != 0) {
                 // 崩溃写盘会留下截断的 zstd 尾；保留已解出的完整记录，标记 truncated。
@@ -80,7 +81,22 @@ inline core::Result<ReadResult> read_records(std::string_view path) {
                 return tl::make_unexpected(
                     core::make_error(core::ErrorCode::TooLarge, "record too large"));
             }
+
+            if (in.pos < in.size) {
+                continue;
+            }
+            // 输入耗尽且输出缓冲区已满时，zstd 仍可能持有已解码数据；
+            // 用已耗尽的 in 继续取，直到输出未填满或帧结束。
+            if (out.pos == out.size) {
+                continue;
+            }
+            if (out.pos == 0 && in.pos == input_before && remaining != 0) {
+                zstd_error = true;
+                zstd_truncated = true;
+                break;
+            }
             zstd_truncated = remaining != 0;
+            break;
         }
         if (zstd_error) {
             break;

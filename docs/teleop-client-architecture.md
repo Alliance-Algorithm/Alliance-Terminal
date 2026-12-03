@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v1.11 |
+| 文档版本 | v1.12 |
 | 状态 | **架构封板**（第 19 节仅剩外部对接信息，不阻塞实现） |
-| 日期 | 2026-12-03 |
+| 日期 | 2026-12-04 |
 | 目标平台 | Linux x86_64 桌面（笔记本 / NUC），X11 与 Wayland |
 | 项目性质 | 非商业，开源交流 |
 | 变更方式 | 标注 **【定稿】** 的条目为已决策；变更需新增 ADR（`docs/adr/NNNN-*.md`） |
@@ -850,7 +850,7 @@ message UiSetClientId {
 | 5 | 非法请求（未知 op / payload 非法） |
 | 6 | 录制错误（`mode=off`、打开/写盘失败、停录失败） |
 | 7 | clientID 非法 |
-| 8 | 内部错误（持久化失败、MQTT 句柄重建失败） |
+| 8 | ACK 前内部错误（持久化失败、切换准备失败） |
 | 9 | 保留（B4b 的“自动停录”不拒绝录制中的修改） |
 
 ### 7.4 单槽与背压（单 UI）
@@ -913,7 +913,9 @@ message UiSetClientId {
 - 录制中改 ID 不会把两个机器人身份写进同一会话；切换后不自动重开录制，由 UI 再发 START_RECORD；
 - MQTT 当前断开时：直接更新，下次连接使用新 ID；
 - 录制中修改时 ack 延迟到 finalize/持久化完成（主循环状态机，不阻塞 IPC/MQTT）；切换期间拒绝 START 和 PUBLISH；
-- 重建失败时 ack 已发出，靠 `UI_HEALTH.mqtt_connected=false` 和日志暴露，节点继续退避重试。
+- ack `0` 只表示切换已受理；旧 Paho 句柄彻底销毁前 node 保持 `WaitingRetire`，仍拒绝 START/PUBLISH，避免旧连接的下行写进新身份会话；
+- 回滚恢复状态文件**原内容/原本不存在**，不是本次运行时的旧 ID；进程在停录/切换完成前收到 SIGTERM 时，未 ack 的 pending 切换回滚、不应用新 ID；
+- **ACK 前**持久化/切换准备失败返回 `8`；**ACK 后**的 MQTT 重建/重连失败不再改变 ack 结果，靠 `UI_HEALTH.mqtt_connected=false` 和日志暴露，节点继续退避重试。
 
 > 这条是 `Agent.md` §6 #5「配置启动读一次」的明确例外：只允许 UI 修改并持久化 clientID，不重写 `node.toml`。
 
@@ -1586,3 +1588,4 @@ DCO（不用 CLA）；SPDX 头 + `REUSE.toml`；README 双语；`ipc-protocol.md
 | v1.9 | 2026-11-29 | `referee_sim` 上行口径 9→8（v1 不实现 `KeyboardMouseControl`）；假图传从 B3 推迟到 M0/B5b |
 | v1.10 | 2026-12-02 | **B4a 回填**：线程表改为 main/epoll + Paho 内部 + recorder 三线程；会话目录去掉 `session_` 前缀（与施工计划一致）；录制文件头移入 zstd 流，文件本身是合法 zstd；记录 Paho 1.3.13 无 `TCP_NODELAY` 的偏差与逃生口 |
 | v1.11 | 2026-12-03 | **B4b 回填**：`ui_link.proto` 定稿；`UiHealth` 增加 `ipc_reconnects/record_queue_depth/record_dropped/ui_tx_dropped`；`UiRecordState.active` 在 starting/stopping 期间保持 true；`SET_CLIENT_ID` 改为先持久化、再停录（失败回滚），延迟 ack |
+| v1.12 | 2026-12-04 | **PR #2 审查回填**：`SET_CLIENT_ID` result 8 限定为 ACK 前持久化/准备失败；ACK 后重连失败走 health/日志；旧 Paho 句柄退役前保持 `WaitingRetire`，拒绝 START/PUBLISH；状态文件失败回滚原内容/不存在状态；UI 可靠 ACK/RecordState 走有界队列，UI 数据在控制队列清空前不发 |

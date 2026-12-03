@@ -375,6 +375,82 @@ TEST(Integration, ClientIdPersistenceFailureKeepsOldId) {
     EXPECT_EQ(WEXITSTATUS(status), 0) << teleop::test::read_file(node_log);
 }
 
+TEST(Integration, ClientIdStopFailureRestoresOriginalStateFile) {
+    ASSERT_NE(g_node_bin, nullptr);
+
+    teleop::test::Broker broker;
+    ASSERT_TRUE(broker.start()) << "mosquitto unavailable";
+    teleop::test::TempDir temp;
+
+    const auto home = temp.path() / "home";
+    const auto ui_socket = temp.path() / "ui.sock";
+    const auto sessions = temp.path() / "sessions";
+    const auto node_log = temp.path() / "node.log";
+    const auto state_dir = home / ".local/state/teleop";
+    std::filesystem::create_directories(state_dir);
+    {
+        std::ofstream state{state_dir / "client_id"};
+        state << "2\n";
+    }
+
+    teleop::test::Child node;
+    ASSERT_TRUE(node.start(
+        "/usr/bin/env",
+        {"HOME=" + home.string(), g_node_bin, "--ui-socket", ui_socket.string(), "--broker",
+         broker.uri(), "--session-root", sessions.string(), "--record-mode", "ui", "--client-id",
+         "1", "--duration", "12"},
+        node_log));
+    ASSERT_TRUE(wait_for_path(ui_socket, 5000)) << teleop::test::read_file(node_log);
+
+    UiClient client{ui_socket.string()};
+    ASSERT_TRUE(client.valid());
+    ASSERT_TRUE(client.hello());
+    ::teleop::ui::UiHelloAck hello_ack;
+    ASSERT_TRUE(client.recv_type(ui::kMsgHelloAck, hello_ack, 3000));
+    EXPECT_EQ(hello_ack.client_id(), "1");
+
+    std::uint32_t result = 99;
+    ::teleop::ui::UiCmd command;
+    command.set_corr(1);
+    command.set_op(static_cast<std::uint32_t>(ui::CommandOp::StartRecord));
+    ASSERT_TRUE(client.send(ui::kMsgCmd, command));
+    ASSERT_TRUE(client.recv_ack(1, result));
+    EXPECT_EQ(result, 0U);
+    ASSERT_TRUE(client.recv_record_state(
+        [](const ::teleop::ui::UiRecordState& state) { return state.active(); }, 5000));
+
+    std::filesystem::path session;
+    const auto deadline = teleop::test::now_ns() + 3'000'000'000;
+    while (teleop::test::now_ns() < deadline && session.empty()) {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(sessions, ec)) {
+            if (entry.is_directory()) {
+                session = entry.path();
+                break;
+            }
+        }
+        if (session.empty()) {
+            wait_ms(10);
+        }
+    }
+    ASSERT_FALSE(session.empty());
+    std::error_code remove_ec;
+    std::filesystem::remove_all(session / "manifest.json.tmp", remove_ec);
+    ASSERT_FALSE(remove_ec);
+    ASSERT_TRUE(std::filesystem::create_directory(session / "manifest.json.tmp"));
+
+    ASSERT_TRUE(client.send_set_client_id(2, "7"));
+    ASSERT_TRUE(client.recv_ack(2, result, 8000));
+    EXPECT_EQ(result, static_cast<std::uint32_t>(ui::CommandResult::RecordError));
+    EXPECT_EQ(teleop::test::read_file(state_dir / "client_id"), "2\n");
+
+    (void)::kill(node.pid(), SIGTERM);
+    int status = 0;
+    ASSERT_TRUE(node.wait(10000, status)) << teleop::test::read_file(node_log);
+    EXPECT_TRUE(WIFEXITED(status)) << teleop::test::read_file(node_log);
+    EXPECT_EQ(WEXITSTATUS(status), 0) << teleop::test::read_file(node_log);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     if (argc < 3) {

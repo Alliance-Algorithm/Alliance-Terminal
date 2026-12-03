@@ -194,10 +194,17 @@ inline core::Result<void> write_manifest(std::string_view path, const Manifest& 
 
     const std::string dir_path = parent.empty() ? std::string{"."} : parent.string();
     const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir_fd >= 0) {
-        (void)::fsync(dir_fd);
-        ::close(dir_fd);
+    if (dir_fd < 0) {
+        return tl::make_unexpected(
+            core::make_error(core::ErrorCode::Io, "manifest dir open failed", errno));
     }
+    if (::fsync(dir_fd) != 0) {
+        const int saved = errno;
+        ::close(dir_fd);
+        return tl::make_unexpected(
+            core::make_error(core::ErrorCode::Io, "manifest dir fsync failed", saved));
+    }
+    ::close(dir_fd);
     return {};
 }
 

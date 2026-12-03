@@ -2,6 +2,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -415,6 +417,31 @@ TEST(UiServer, RecordStateAndHealthAreForwarded) {
     EXPECT_EQ(health_out.record_queue_depth(), 4U);
     EXPECT_EQ(health_out.record_dropped(), 5U);
     EXPECT_EQ(health_out.ui_tx_dropped(), 6U);
+}
+
+TEST(UiServer, RefusesToDeleteRegularFile) {
+    TempSocket temp;
+    {
+        std::ofstream out{temp.socket_path()};
+        out << "keep me";
+    }
+    FakeSink sink;
+    ui::UiServer server{make_config(temp)};
+    EXPECT_FALSE(server.open());
+    std::ifstream in{temp.socket_path()};
+    std::string content{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(content, "keep me");
+}
+
+TEST(UiServer, RefusesToStealLiveSocket) {
+    TempSocket temp;
+    FakeSink sink;
+    ui::UiServer first{make_config(temp)};
+    ASSERT_TRUE(first.open());
+
+    ui::UiServer second{make_config(temp)};
+    EXPECT_FALSE(second.open());
+    first.close();
 }
 
 TEST(UiServer, VersionMismatchIsRejected) {

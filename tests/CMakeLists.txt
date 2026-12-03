@@ -51,30 +51,42 @@ target_compile_options(test_mqtt_client PRIVATE -Wall -Wextra)
 add_test(NAME integration_mqtt_client COMMAND test_mqtt_client)
 set_tests_properties(integration_mqtt_client PROPERTIES TIMEOUT 30 LABELS integration)
 
-add_executable(test_end_to_end integration/test_end_to_end.cpp)
-target_link_libraries(test_end_to_end PRIVATE teleop_record GTest::gtest)
-target_compile_options(test_end_to_end PRIVATE -Wall -Wextra)
-add_test(
-    NAME integration_end_to_end
-    COMMAND test_end_to_end $<TARGET_FILE:teleop_node> $<TARGET_FILE:teleop_sim>
-            $<TARGET_FILE:referee_sim>)
-add_dependencies(test_end_to_end teleop_node teleop_sim referee_sim)
-set_tests_properties(integration_end_to_end PROPERTIES TIMEOUT 40 LABELS integration)
+if(TARGET teleop_node AND TARGET teleop_sim AND TARGET referee_sim)
+    add_executable(test_end_to_end integration/test_end_to_end.cpp)
+    target_link_libraries(test_end_to_end PRIVATE teleop_record GTest::gtest)
+    target_compile_options(test_end_to_end PRIVATE -Wall -Wextra)
+    add_test(
+        NAME integration_end_to_end
+        COMMAND test_end_to_end $<TARGET_FILE:teleop_node> $<TARGET_FILE:teleop_sim>
+                $<TARGET_FILE:referee_sim>)
+    add_dependencies(test_end_to_end teleop_node teleop_sim referee_sim)
+    set_tests_properties(integration_end_to_end PROPERTIES TIMEOUT 40 LABELS integration)
+else()
+    message(STATUS "Skipping integration_end_to_end: missing simulator targets")
+endif()
 
-add_executable(test_ui_link integration/test_ui_link.cpp)
-target_link_libraries(test_ui_link PRIVATE teleop_uilink teleop_ipc teleop_proto GTest::gtest)
-target_compile_options(test_ui_link PRIVATE -Wall -Wextra)
-add_test(
-    NAME integration_ui_link
-    COMMAND test_ui_link $<TARGET_FILE:teleop_node> $<TARGET_FILE:referee_sim>)
-add_dependencies(test_ui_link teleop_node referee_sim)
-set_tests_properties(integration_ui_link PROPERTIES TIMEOUT 40 LABELS integration)
+if(TARGET teleop_node AND TARGET referee_sim)
+    add_executable(test_ui_link integration/test_ui_link.cpp)
+    target_link_libraries(test_ui_link PRIVATE teleop_uilink teleop_ipc teleop_proto GTest::gtest)
+    target_compile_options(test_ui_link PRIVATE -Wall -Wextra)
+    add_test(
+        NAME integration_ui_link
+        COMMAND test_ui_link $<TARGET_FILE:teleop_node> $<TARGET_FILE:referee_sim>)
+    add_dependencies(test_ui_link teleop_node referee_sim)
+    set_tests_properties(integration_ui_link PROPERTIES TIMEOUT 40 LABELS integration)
+else()
+    message(STATUS "Skipping integration_ui_link: missing node or referee target")
+endif()
 
-add_executable(test_no_rmcs integration/test_no_rmcs.cpp)
-target_link_libraries(test_no_rmcs PRIVATE teleop_record GTest::gtest)
-target_compile_options(test_no_rmcs PRIVATE -Wall -Wextra)
-add_test(
-    NAME integration_no_rmcs
-    COMMAND test_no_rmcs $<TARGET_FILE:teleop_node> $<TARGET_FILE:teleop_sim>)
-add_dependencies(test_no_rmcs teleop_node teleop_sim)
-set_tests_properties(integration_no_rmcs PROPERTIES TIMEOUT 30 LABELS integration)
+if(TARGET teleop_node AND TARGET teleop_sim)
+    add_executable(test_no_rmcs integration/test_no_rmcs.cpp)
+    target_link_libraries(test_no_rmcs PRIVATE teleop_record GTest::gtest)
+    target_compile_options(test_no_rmcs PRIVATE -Wall -Wextra)
+    add_test(
+        NAME integration_no_rmcs
+        COMMAND test_no_rmcs $<TARGET_FILE:teleop_node> $<TARGET_FILE:teleop_sim>)
+    add_dependencies(test_no_rmcs teleop_node teleop_sim)
+    set_tests_properties(integration_no_rmcs PROPERTIES TIMEOUT 30 LABELS integration)
+else()
+    message(STATUS "Skipping integration_no_rmcs: missing node or teleop_sim target")
+endif()

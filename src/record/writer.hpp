@@ -133,18 +133,29 @@ public:
             }
             return {};
         }
+        core::Error first_error{};
         auto result = compress(nullptr, 0, ZSTD_e_end);
-        if (result) {
-            (void)::fsync(fd_);
+        if (!result) {
+            first_error = result.error();
         }
-        ::close(fd_);
-        fd_ = -1;
+        if (fd_ >= 0) {
+            if (::fsync(fd_) != 0 && first_error.code == core::ErrorCode::None) {
+                first_error = core::make_error(core::ErrorCode::Io, "record fsync failed", errno);
+            }
+            if (::close(fd_) != 0 && first_error.code == core::ErrorCode::None) {
+                first_error = core::make_error(core::ErrorCode::Io, "record close failed", errno);
+            }
+            fd_ = -1;
+        }
         if (cctx_ != nullptr) {
             ZSTD_freeCCtx(cctx_);
             cctx_ = nullptr;
         }
         open_ = false;
-        return result;
+        if (first_error.code != core::ErrorCode::None) {
+            return tl::make_unexpected(first_error);
+        }
+        return {};
     }
 
 private:

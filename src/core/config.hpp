@@ -172,20 +172,48 @@ inline NodeConfig default_config(const DefaultPaths& paths) {
 
 namespace detail {
 
-inline std::optional<std::string>
+template <typename T>
+struct ReadResult {
+    std::optional<T> value;
+    bool wrong_type{false};
+};
+
+inline ReadResult<std::string>
     read_string(const toml::table& table, std::string_view section, std::string_view key) {
-    if (auto value = table[section][key].value<std::string>()) {
-        return *value;
+    const auto* section_node = table.get(section);
+    if (section_node == nullptr) {
+        return {};
     }
-    return std::nullopt;
+    if (!section_node->is_table()) {
+        return {{}, true};
+    }
+    const auto* node = section_node->as_table()->get(key);
+    if (node == nullptr) {
+        return {};
+    }
+    if (!node->is_string()) {
+        return {{}, true};
+    }
+    return {node->value<std::string>(), false};
 }
 
-inline std::optional<std::int64_t>
+inline ReadResult<std::int64_t>
     read_int(const toml::table& table, std::string_view section, std::string_view key) {
-    if (auto value = table[section][key].value<std::int64_t>()) {
-        return *value;
+    const auto* section_node = table.get(section);
+    if (section_node == nullptr) {
+        return {};
     }
-    return std::nullopt;
+    if (!section_node->is_table()) {
+        return {{}, true};
+    }
+    const auto* node = section_node->as_table()->get(key);
+    if (node == nullptr) {
+        return {};
+    }
+    if (!node->is_integer()) {
+        return {{}, true};
+    }
+    return {node->value<std::int64_t>(), false};
 }
 
 inline bool set_error(std::string* detail, std::string message) {
@@ -213,105 +241,190 @@ inline Result<NodeConfig> parse_config_text(
     try {
         const toml::table table = toml::parse(text);
 
-        if (auto value = detail::read_string(table, "ipc", "socket_path")) {
-            config.ipc.socket_path = expand_home(*value, paths.home);
+        auto ipc_socket_path = detail::read_string(table, "ipc", "socket_path");
+        if (ipc_socket_path.wrong_type) {
+            detail::set_error(error_detail, "ipc.socket_path must be a string");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
         }
-        if (auto value = detail::read_int(table, "ipc", "allowed_peer_uid")) {
-            if (!detail::in_range(*value, -1, 1'000'000)) {
+        if (ipc_socket_path.value) {
+            config.ipc.socket_path = expand_home(*ipc_socket_path.value, paths.home);
+        }
+        auto ipc_allowed_peer_uid = detail::read_int(table, "ipc", "allowed_peer_uid");
+        if (ipc_allowed_peer_uid.wrong_type) {
+            detail::set_error(error_detail, "ipc.allowed_peer_uid must be an integer");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (ipc_allowed_peer_uid.value) {
+            if (!detail::in_range(*ipc_allowed_peer_uid.value, -1, 1'000'000)) {
                 detail::set_error(error_detail, "ipc.allowed_peer_uid out of range");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
-            config.ipc.allowed_peer_uid = static_cast<int>(*value);
+            config.ipc.allowed_peer_uid = static_cast<int>(*ipc_allowed_peer_uid.value);
         }
-        if (auto value = detail::read_int(table, "ipc", "down_hz")) {
-            if (!detail::in_range(*value, 1, 1000)) {
+        auto ipc_down_hz = detail::read_int(table, "ipc", "down_hz");
+        if (ipc_down_hz.wrong_type) {
+            detail::set_error(error_detail, "ipc.down_hz must be an integer");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (ipc_down_hz.value) {
+            if (!detail::in_range(*ipc_down_hz.value, 1, 1000)) {
                 detail::set_error(error_detail, "ipc.down_hz out of range");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
-            config.ipc.down_hz = static_cast<int>(*value);
+            config.ipc.down_hz = static_cast<int>(*ipc_down_hz.value);
         }
-        if (auto value = detail::read_int(table, "ipc", "health_timeout_ms")) {
-            if (!detail::in_range(*value, 100, 60'000)) {
+        auto ipc_health_timeout_ms = detail::read_int(table, "ipc", "health_timeout_ms");
+        if (ipc_health_timeout_ms.wrong_type) {
+            detail::set_error(error_detail, "ipc.health_timeout_ms must be an integer");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (ipc_health_timeout_ms.value) {
+            if (!detail::in_range(*ipc_health_timeout_ms.value, 100, 60'000)) {
                 detail::set_error(error_detail, "ipc.health_timeout_ms out of range");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
-            config.ipc.health_timeout_ms = static_cast<int>(*value);
+            config.ipc.health_timeout_ms = static_cast<int>(*ipc_health_timeout_ms.value);
         }
 
-        if (auto value = detail::read_string(table, "mqtt", "broker")) {
-            config.mqtt.broker = *value;
+        auto mqtt_broker = detail::read_string(table, "mqtt", "broker");
+        if (mqtt_broker.wrong_type) {
+            detail::set_error(error_detail, "mqtt.broker must be a string");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
         }
-        if (auto value = detail::read_string(table, "mqtt", "client_id")) {
-            config.mqtt.client_id = *value;
+        if (mqtt_broker.value) {
+            config.mqtt.broker = *mqtt_broker.value;
         }
-        if (auto value = detail::read_int(table, "mqtt", "keep_alive_s")) {
-            if (!detail::in_range(*value, 5, 3600)) {
+        auto mqtt_client_id = detail::read_string(table, "mqtt", "client_id");
+        if (mqtt_client_id.wrong_type) {
+            detail::set_error(error_detail, "mqtt.client_id must be a string");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (mqtt_client_id.value) {
+            config.mqtt.client_id = *mqtt_client_id.value;
+        }
+        auto mqtt_keep_alive_s = detail::read_int(table, "mqtt", "keep_alive_s");
+        if (mqtt_keep_alive_s.wrong_type) {
+            detail::set_error(error_detail, "mqtt.keep_alive_s must be an integer");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (mqtt_keep_alive_s.value) {
+            if (!detail::in_range(*mqtt_keep_alive_s.value, 5, 3600)) {
                 detail::set_error(error_detail, "mqtt.keep_alive_s out of range");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
-            config.mqtt.keep_alive_s = static_cast<int>(*value);
+            config.mqtt.keep_alive_s = static_cast<int>(*mqtt_keep_alive_s.value);
         }
-        if (auto value = detail::read_int(table, "mqtt", "connect_timeout_s")) {
-            if (!detail::in_range(*value, 1, 120)) {
+        auto mqtt_connect_timeout_s = detail::read_int(table, "mqtt", "connect_timeout_s");
+        if (mqtt_connect_timeout_s.wrong_type) {
+            detail::set_error(error_detail, "mqtt.connect_timeout_s must be an integer");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (mqtt_connect_timeout_s.value) {
+            if (!detail::in_range(*mqtt_connect_timeout_s.value, 1, 120)) {
                 detail::set_error(error_detail, "mqtt.connect_timeout_s out of range");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
-            config.mqtt.connect_timeout_s = static_cast<int>(*value);
+            config.mqtt.connect_timeout_s = static_cast<int>(*mqtt_connect_timeout_s.value);
         }
-        if (auto value = detail::read_int(table, "mqtt", "max_buffered_messages")) {
-            if (!detail::in_range(*value, 1, 65'536)) {
+        auto mqtt_max_buffered_messages = detail::read_int(table, "mqtt", "max_buffered_messages");
+        if (mqtt_max_buffered_messages.wrong_type) {
+            detail::set_error(error_detail, "mqtt.max_buffered_messages must be an integer");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (mqtt_max_buffered_messages.value) {
+            if (!detail::in_range(*mqtt_max_buffered_messages.value, 1, 65'536)) {
                 detail::set_error(error_detail, "mqtt.max_buffered_messages out of range");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
-            config.mqtt.max_buffered_messages = static_cast<int>(*value);
+            config.mqtt.max_buffered_messages = static_cast<int>(*mqtt_max_buffered_messages.value);
         }
 
-        if (auto value = detail::read_string(table, "record", "session_root")) {
-            config.record.session_root = expand_home(*value, paths.home);
+        auto record_session_root = detail::read_string(table, "record", "session_root");
+        if (record_session_root.wrong_type) {
+            detail::set_error(error_detail, "record.session_root must be a string");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
         }
-        if (auto value = detail::read_string(table, "record", "mode")) {
-            const auto mode = parse_record_mode(*value);
+        if (record_session_root.value) {
+            config.record.session_root = expand_home(*record_session_root.value, paths.home);
+        }
+        auto record_mode = detail::read_string(table, "record", "mode");
+        if (record_mode.wrong_type) {
+            detail::set_error(error_detail, "record.mode must be a string");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (record_mode.value) {
+            const auto mode = parse_record_mode(*record_mode.value);
             if (!mode) {
                 detail::set_error(error_detail, "record.mode must be off/ui/auto");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
             config.record.mode = *mode;
         }
-        if (auto value = detail::read_int(table, "record", "flush_interval_ms")) {
-            if (!detail::in_range(*value, 10, 5000)) {
+        auto record_flush_interval_ms = detail::read_int(table, "record", "flush_interval_ms");
+        if (record_flush_interval_ms.wrong_type) {
+            detail::set_error(error_detail, "record.flush_interval_ms must be an integer");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (record_flush_interval_ms.value) {
+            if (!detail::in_range(*record_flush_interval_ms.value, 10, 5000)) {
                 detail::set_error(error_detail, "record.flush_interval_ms out of range");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
-            config.record.flush_interval_ms = static_cast<int>(*value);
+            config.record.flush_interval_ms = static_cast<int>(*record_flush_interval_ms.value);
         }
-        if (auto value = detail::read_int(table, "record", "queue_capacity")) {
-            if (!detail::in_range(*value, 16, 65'536)) {
+        auto record_queue_capacity = detail::read_int(table, "record", "queue_capacity");
+        if (record_queue_capacity.wrong_type) {
+            detail::set_error(error_detail, "record.queue_capacity must be an integer");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (record_queue_capacity.value) {
+            if (!detail::in_range(*record_queue_capacity.value, 16, 65'536)) {
                 detail::set_error(error_detail, "record.queue_capacity out of range");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
-            config.record.queue_capacity = static_cast<int>(*value);
+            config.record.queue_capacity = static_cast<int>(*record_queue_capacity.value);
         }
 
-        if (auto value = detail::read_string(table, "ui", "socket_path")) {
-            config.ui.socket_path = expand_home(*value, paths.home);
+        auto ui_socket_path = detail::read_string(table, "ui", "socket_path");
+        if (ui_socket_path.wrong_type) {
+            detail::set_error(error_detail, "ui.socket_path must be a string");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
         }
-        if (auto value = detail::read_int(table, "ui", "allowed_peer_uid")) {
-            if (!detail::in_range(*value, -1, 1'000'000)) {
+        if (ui_socket_path.value) {
+            config.ui.socket_path = expand_home(*ui_socket_path.value, paths.home);
+        }
+        auto ui_allowed_peer_uid = detail::read_int(table, "ui", "allowed_peer_uid");
+        if (ui_allowed_peer_uid.wrong_type) {
+            detail::set_error(error_detail, "ui.allowed_peer_uid must be an integer");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (ui_allowed_peer_uid.value) {
+            if (!detail::in_range(*ui_allowed_peer_uid.value, -1, 1'000'000)) {
                 detail::set_error(error_detail, "ui.allowed_peer_uid out of range");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
-            config.ui.allowed_peer_uid = static_cast<int>(*value);
+            config.ui.allowed_peer_uid = static_cast<int>(*ui_allowed_peer_uid.value);
         }
-        if (auto value = detail::read_int(table, "ui", "health_hz")) {
-            if (!detail::in_range(*value, 1, 10)) {
+        auto ui_health_hz = detail::read_int(table, "ui", "health_hz");
+        if (ui_health_hz.wrong_type) {
+            detail::set_error(error_detail, "ui.health_hz must be an integer");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (ui_health_hz.value) {
+            if (!detail::in_range(*ui_health_hz.value, 1, 10)) {
                 detail::set_error(error_detail, "ui.health_hz out of range");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
-            config.ui.health_hz = static_cast<int>(*value);
+            config.ui.health_hz = static_cast<int>(*ui_health_hz.value);
         }
 
-        if (auto value = detail::read_string(table, "log", "level")) {
-            config.log.level = *value;
+        auto log_level = detail::read_string(table, "log", "level");
+        if (log_level.wrong_type) {
+            detail::set_error(error_detail, "log.level must be a string");
+            return config_fail(ErrorCode::InvalidArgument, "config invalid");
+        }
+        if (log_level.value) {
+            config.log.level = *log_level.value;
         }
     } catch (const toml::parse_error& error) {
         if (error_detail != nullptr) {
@@ -345,13 +458,18 @@ inline Result<NodeConfig> parse_config_text(
 }
 
 inline Result<NodeConfig> load_config_file(
-    std::string_view path, const DefaultPaths& paths, std::string* error_detail = nullptr) {
+    std::string_view path, const DefaultPaths& paths, std::string* error_detail = nullptr,
+    bool allow_missing = true) {
     std::error_code ec;
     const std::string file_path{path};
     if (!std::filesystem::exists(file_path, ec)) {
         if (ec) {
             detail::set_error(error_detail, "cannot stat config file");
             return config_fail(ErrorCode::Io, "config stat failed", ec.value());
+        }
+        if (!allow_missing) {
+            detail::set_error(error_detail, "explicit config file does not exist");
+            return config_fail(ErrorCode::InvalidArgument, "config missing");
         }
         return default_config(paths);
     }
@@ -364,6 +482,111 @@ inline Result<NodeConfig> load_config_file(
     std::string text;
     text.assign(std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{});
     return parse_config_text(text, paths, error_detail);
+}
+
+// 运行期 clientID 回滚需要的原始文件快照（包含“原本不存在”）。
+struct TextFileSnapshot {
+    bool exists{false};
+    std::string content;
+};
+
+inline Result<TextFileSnapshot> snapshot_text_file(std::string_view path) {
+    if (path.empty()) {
+        return tl::make_unexpected(make_error(ErrorCode::InvalidArgument, "snapshot path empty"));
+    }
+    std::error_code ec;
+    const std::filesystem::path file_path{std::string{path}};
+    if (!std::filesystem::exists(file_path, ec)) {
+        if (ec) {
+            return tl::make_unexpected(
+                make_error(ErrorCode::Io, "snapshot stat failed", ec.value()));
+        }
+        return TextFileSnapshot{};
+    }
+
+    std::ifstream input{file_path, std::ios::binary};
+    if (!input) {
+        return tl::make_unexpected(make_error(ErrorCode::Io, "snapshot open failed", errno));
+    }
+    TextFileSnapshot snapshot;
+    snapshot.exists = true;
+    snapshot.content.assign(
+        std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{});
+    if (input.bad()) {
+        return tl::make_unexpected(make_error(ErrorCode::Io, "snapshot read failed", errno));
+    }
+    return snapshot;
+}
+
+inline Result<void> restore_text_file(std::string_view path, const TextFileSnapshot& snapshot) {
+    if (path.empty()) {
+        return tl::make_unexpected(make_error(ErrorCode::InvalidArgument, "restore path empty"));
+    }
+    if (!snapshot.exists) {
+        if (::unlink(std::string{path}.c_str()) != 0 && errno != ENOENT) {
+            return tl::make_unexpected(make_error(ErrorCode::Io, "restore unlink failed", errno));
+        }
+        return {};
+    }
+
+    const std::filesystem::path file_path{std::string{path}};
+    const auto parent = file_path.parent_path();
+    std::error_code ec;
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            return tl::make_unexpected(
+                make_error(ErrorCode::Io, "restore mkdir failed", ec.value()));
+        }
+    }
+
+    const std::string temp_path = file_path.string() + ".restore";
+    const int fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return tl::make_unexpected(make_error(ErrorCode::Io, "restore open failed", errno));
+    }
+
+    std::size_t written = 0;
+    while (written < snapshot.content.size()) {
+        const auto result =
+            ::write(fd, snapshot.content.data() + written, snapshot.content.size() - written);
+        if (result < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            const int saved = errno;
+            ::close(fd);
+            ::unlink(temp_path.c_str());
+            return tl::make_unexpected(make_error(ErrorCode::Io, "restore write failed", saved));
+        }
+        if (result == 0) {
+            ::close(fd);
+            ::unlink(temp_path.c_str());
+            return tl::make_unexpected(make_error(ErrorCode::Io, "restore write returned zero"));
+        }
+        written += static_cast<std::size_t>(result);
+    }
+    if (::fsync(fd) != 0) {
+        const int saved = errno;
+        ::close(fd);
+        ::unlink(temp_path.c_str());
+        return tl::make_unexpected(make_error(ErrorCode::Io, "restore fsync failed", saved));
+    }
+    ::close(fd);
+
+    if (::rename(temp_path.c_str(), file_path.string().c_str()) != 0) {
+        const int saved = errno;
+        ::unlink(temp_path.c_str());
+        return tl::make_unexpected(make_error(ErrorCode::Io, "restore rename failed", saved));
+    }
+    if (!parent.empty()) {
+        const int dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dir_fd >= 0) {
+            (void)::fsync(dir_fd);
+            ::close(dir_fd);
+        }
+    }
+    return {};
 }
 
 // 文件不存在返回空 optional；内容非法或读失败返回 Error。

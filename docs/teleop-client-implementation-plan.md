@@ -2,10 +2,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v1.15 |
+| 文档版本 | v1.16 |
 | 状态 | **施工中**（B0、B1、B5a、B2、B2b、B3、**B4a、B4b** 已完成；I0 Link/组件/launch 和 600 s 基线已通过，**runtime 因外部依赖挂起**；下一阶段 B5b / M0） |
-| 日期 | 2026-12-03 |
-| 关联文档 | `teleop-client-architecture.md`（v1.11）、`custom-terminal-protocol.md`、`teleop-client-dev-environment.md`（v0.3）、`ipc-protocol.md`（v1.1）、`logging.md` |
+| 日期 | 2026-12-04 |
+| 关联文档 | `teleop-client-architecture.md`（v1.12）、`custom-terminal-protocol.md`、`teleop-client-dev-environment.md`（v0.3）、`ipc-protocol.md`（v1.1）、`logging.md` |
 
 > 本文是"**怎么建**"的施工图：顺序、目录、批次、验收标准。
 > "**为什么这么设计**"在架构文档里，本文不重复。
@@ -446,6 +446,16 @@ RMCS 运行时控制负责人和下游 `CustomByteBlock` 消费组件尚未完�
 
 ---
 
+### 9.5 PR #2 CodeRabbit 修复（2026-12-04）
+
+- 逐条核对 PR #2 的 20 条 Major、25 条 Minor、1 条 Nitpick；结论和未修复项见 [CodeRabbit 修复记录](coderabbit-pr2-fixes.md)。
+- 修复 27 条必须项：配置类型错误、SUBACK 全量校验、断线句柄退役、clientID `WaitingRetire`、状态文件原值回滚、shutdown 回滚、zstd 输出 drain、Recorder 状态竞态、flush/marker/manifest 错误传播、会话计数、manifest 目录 fsync、Writer fsync、UI socket 安全检查、UI 可靠控制队列、CMake 目标守卫、测试子进程宽限、teleop_sim 路径检查、epoll 退出码、UI 限速时间。
+- 额外修复 `start_subscribe()` 主题重复 push 导致 topic/qos 数组长度不一致的问题。
+- `test_config` 增加类型错误、显式缺失配置、状态文件快照/恢复用例；`test_record` 增加跨会话计数、zstd 输出边界、final/periodic manifest 故障用例；`test_ui_server` 增加 socket 路径安全用例；`integration_ui_link` 增加停录失败回滚原状态文件用例。
+- `dev`/`ci` 20/20；`TELEOP_BUILD_TOOLS=OFF` + `BUILD_TESTING=ON` 可配置。
+
+---
+
 ## 10. 变更记录
 
 | 版本 | 日期 | 说明 |
@@ -467,3 +477,4 @@ RMCS 运行时控制负责人和下游 `CustomByteBlock` 消费组件尚未完�
 
 | v1.14 | 2026-12-02 | **B4a 落地**：`teleop-node`（IPC/MQTT/录制）、`record.proto` + zstd 会话文件、clientID 热切换、`sim-demo.sh` 全链路、3 个集成测试、CI 全链路；依赖改为 spdlog/zstd/toml++ 系统包；B4b（uilink）未开始 |
 | v1.15 | 2026-12-03 | **B4b 落地**：`ui_link.proto` 定稿；`UiServer`（单 UI/23 路单槽/1 Hz Health/RecordState/7 条指令/延迟 ack）；node 显式优先级；clientID UI 修改 + 持久化回滚；新增 `test_ui_server`、`integration_ui_link`；`dev`/`ci` 20/20；B4 完成 |
+| v1.16 | 2026-12-04 | **PR #2 审查修复**：修复 27 条必须项（配置类型、订阅校验、Paho 句柄退役、clientID/状态文件回滚、录制错误传播、UI socket/可靠控制队列、CMake 目标守卫等）；新增 [修复记录](coderabbit-pr2-fixes.md)；`dev`/`ci` 20/20；19 条可选项保留并标注“仅代码审查，未具体实测” |

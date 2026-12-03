@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -92,12 +93,44 @@ public:
             }
         }
 
-        (void)::unlink(config_.socket_path.c_str());
         auto address = link::UnixAddress::path(config_.socket_path);
         if (!address) {
             core::log_error(core::kLogUi, "open failed reason=bad_socket_path");
             return false;
         }
+
+        struct stat existing {};
+        if (::lstat(config_.socket_path.c_str(), &existing) == 0) {
+            if (!S_ISSOCK(existing.st_mode)) {
+                core::log_error(
+                    core::kLogUi, "open failed path={} reason=not_a_socket", config_.socket_path);
+                return false;
+            }
+            auto probe = link::Socket::connect(*address);
+            if (probe) {
+                core::log_error(
+                    core::kLogUi, "open failed path={} reason=socket_in_use", config_.socket_path);
+                return false;
+            }
+            if (probe.error().sys_errno != ECONNREFUSED && probe.error().sys_errno != ENOENT) {
+                core::log_error(
+                    core::kLogUi, "open failed path={} reason=probe errno={}", config_.socket_path,
+                    probe.error().sys_errno);
+                return false;
+            }
+            if (::unlink(config_.socket_path.c_str()) != 0) {
+                core::log_error(
+                    core::kLogUi, "open failed path={} reason=unlink errno={}", config_.socket_path,
+                    errno);
+                return false;
+            }
+        } else if (errno != ENOENT) {
+            core::log_error(
+                core::kLogUi, "open failed path={} reason=stat errno={}", config_.socket_path,
+                errno);
+            return false;
+        }
+
         auto listener = link::Listener::open(*address, 2);
         if (!listener) {
             core::log_error(
@@ -135,8 +168,14 @@ public:
             poll_pending(now_ns);
         }
         if (active_.has_value()) {
-            receive_active(now_ns);
+            (void)flush_control();
             if (active_.has_value()) {
+                receive_active(now_ns);
+            }
+            if (active_.has_value()) {
+                (void)flush_control();
+            }
+            if (active_.has_value() && control_queue_.empty()) {
                 drain_data(now_ns);
             }
         }
@@ -259,6 +298,13 @@ private:
         std::uint64_t drops{0};
     };
 
+    struct ControlMessage {
+        std::uint8_t type{0};
+        std::vector<std::byte> body;
+    };
+
+    static constexpr std::size_t kControlQueueCapacity = 64;
+
     void accept_connections(std::int64_t now_ns) {
         for (int i = 0; i < 4; ++i) {
             auto socket = listener_->accept();
@@ -359,6 +405,9 @@ private:
 
     void receive_active(std::int64_t now_ns) {
         for (int i = 0; i < 32; ++i) {
+            if (control_queue_.size() >= kControlQueueCapacity) {
+                break;
+            }
             auto frame = active_->recv(rx_buffer_);
             if (!frame) {
                 if (frame.error().code == link::ErrorCode::WouldBlock) {
@@ -486,13 +535,45 @@ private:
         if (!active_.has_value()) {
             return false;
         }
+        if (droppable) {
+            if (!control_queue_.empty()) {
+                tx_dropped_atomic_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            return send_direct(msg_type, message);
+        }
+
         const auto size = message.ByteSizeLong();
-        if (size > tx_body_.size()) {
+        if (size > link::kMaxBodyBytes) {
             close_active("control message too large");
             return false;
         }
-        if (!message.SerializeToArray(tx_body_.data(), static_cast<int>(tx_body_.size()))) {
+        if (control_queue_.size() >= kControlQueueCapacity) {
+            close_active("control queue full");
+            return false;
+        }
+
+        ControlMessage entry;
+        entry.type = msg_type;
+        entry.body.resize(static_cast<std::size_t>(size));
+        if (size > 0
+            && !message.SerializeToArray(entry.body.data(), static_cast<int>(entry.body.size()))) {
             close_active("control serialize failed");
+            return false;
+        }
+        control_queue_.push_back(std::move(entry));
+        return true;
+    }
+
+    template <typename Message>
+    bool send_direct(std::uint8_t msg_type, const Message& message) {
+        const auto size = message.ByteSizeLong();
+        if (size > tx_body_.size()) {
+            close_active("health message too large");
+            return false;
+        }
+        if (!message.SerializeToArray(tx_body_.data(), static_cast<int>(tx_body_.size()))) {
+            close_active("health serialize failed");
             return false;
         }
 
@@ -500,30 +581,55 @@ private:
             msg_type, std::span<const std::byte>{tx_body_.data(), static_cast<std::size_t>(size)},
             tx_frame_);
         if (!prepared) {
-            close_active("control prepare failed");
+            close_active("health prepare failed");
             return false;
         }
         auto sent = active_->send_prepared(std::span<const std::byte>{tx_frame_.data(), *prepared});
         if (!sent) {
             if (sent.error().code == link::ErrorCode::WouldBlock) {
                 tx_dropped_atomic_.fetch_add(1, std::memory_order_relaxed);
-                if (droppable) {
-                    return false;
-                }
-                close_active("control would block");
                 return false;
             }
-            close_active("control send failed");
+            close_active("health send failed");
             return false;
         }
-
-        switch (msg_type) {
-        case kMsgHealth: ++stats_.tx_health; break;
-        case kMsgRecordState: ++stats_.tx_record_state; break;
-        case kMsgCmdAck: ++stats_.tx_acks; break;
-        default: break;
-        }
+        ++stats_.tx_health;
         return true;
+    }
+
+    bool flush_control() {
+        while (active_.has_value() && !control_queue_.empty()) {
+            auto& message = control_queue_.front();
+            if (!control_prepared_size_.has_value()) {
+                auto prepared = active_->prepare(
+                    message.type,
+                    std::span<const std::byte>{message.body.data(), message.body.size()},
+                    tx_frame_);
+                if (!prepared) {
+                    close_active("control prepare failed");
+                    return false;
+                }
+                control_prepared_size_ = *prepared;
+            }
+            auto sent = active_->send_prepared(
+                std::span<const std::byte>{tx_frame_.data(), *control_prepared_size_});
+            if (!sent) {
+                if (sent.error().code == link::ErrorCode::WouldBlock) {
+                    return false;
+                }
+                close_active("control send failed");
+                return false;
+            }
+            switch (message.type) {
+            case kMsgHealth: ++stats_.tx_health; break;
+            case kMsgRecordState: ++stats_.tx_record_state; break;
+            case kMsgCmdAck: ++stats_.tx_acks; break;
+            default: break;
+            }
+            control_queue_.pop_front();
+            control_prepared_size_.reset();
+        }
+        return active_.has_value();
     }
 
     template <typename Message>
@@ -649,6 +755,8 @@ private:
 
     void close_active(std::string_view reason) {
         pending_ack_corr_.reset();
+        control_queue_.clear();
+        control_prepared_size_.reset();
         stream_active_.store(false, std::memory_order_release);
         if (!active_.has_value()) {
             reset_stream();
@@ -681,6 +789,8 @@ private:
     std::optional<::teleop::ui::UiHealth> health_;
     ::teleop::ui::UiRecordState record_state_{};
     std::optional<std::uint32_t> pending_ack_corr_;
+    std::deque<ControlMessage> control_queue_;
+    std::optional<std::size_t> control_prepared_size_;
 
     mutable std::mutex slot_mutex_;
     std::array<Slot, kMaxChannelCount + 1> slots_{};

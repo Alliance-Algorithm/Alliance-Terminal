@@ -131,9 +131,9 @@ private:
     void stop_session();
     void drain_queue();
     bool write_item(const Item& item);
-    void write_marker_to_both(
+    [[nodiscard]] bool write_marker_to_both(
         Marker marker, std::int64_t t_mono_ns, std::span<const std::byte> payload);
-    void update_manifest();
+    [[nodiscard]] bool update_manifest();
     void fail_session(const core::Error& error);
     void set_state(RecorderState state, std::string error = {});
     void set_error_code(RecorderErrorCode code) noexcept;
@@ -178,6 +178,11 @@ private:
     std::atomic<std::uint64_t> up_dropped_{0};
     std::atomic<std::uint64_t> down_dropped_{0};
     std::atomic<std::uint64_t> record_dropped_{0};
+    std::atomic<std::uint64_t> session_up_records_{0};
+    std::atomic<std::uint64_t> session_down_records_{0};
+    std::atomic<std::uint64_t> session_up_dropped_{0};
+    std::atomic<std::uint64_t> session_down_dropped_{0};
+    std::atomic<std::uint64_t> session_record_dropped_{0};
     std::atomic<std::uint64_t> enqueued_{0};
     std::atomic<std::uint64_t> markers_{0};
     std::atomic<std::uint64_t> manifest_updates_{0};
@@ -214,9 +219,9 @@ inline bool Recorder::start(RecorderStartConfig config) {
         if (queue_capacity_ == 0) {
             queue_capacity_ = 1;
         }
+        set_error_code(RecorderErrorCode::None);
+        set_state(RecorderState::Starting);
     }
-    set_error_code(RecorderErrorCode::None);
-    set_state(RecorderState::Starting);
     queue_cv_.notify_all();
     return true;
 }
@@ -230,8 +235,8 @@ inline void Recorder::stop() {
         pending_start_ = false;
         pending_config_ = RecorderStartConfig{};
         pending_stop_ = true;
+        set_state(RecorderState::Stopping);
     }
-    set_state(RecorderState::Stopping);
     queue_cv_.notify_all();
 }
 
@@ -251,8 +256,10 @@ inline void Recorder::enqueue(
     if (payload.size() > kRecorderMaxPayloadBytes) {
         if (direction == DIRECTION_UP) {
             ++up_dropped_;
+            ++session_up_dropped_;
         } else {
             ++down_dropped_;
+            ++session_down_dropped_;
         }
         return;
     }
@@ -262,8 +269,10 @@ inline void Recorder::enqueue(
             || queue_count_ >= queue_capacity_) {
             if (direction == DIRECTION_UP) {
                 ++up_dropped_;
+                ++session_up_dropped_;
             } else {
                 ++down_dropped_;
+                ++session_down_dropped_;
             }
             return;
         }
@@ -289,6 +298,7 @@ inline void
     }
     if (payload.size() > kRecorderMaxPayloadBytes) {
         ++record_dropped_;
+        ++session_record_dropped_;
         return;
     }
     {
@@ -296,6 +306,7 @@ inline void
         if (state_.load(std::memory_order_acquire) != RecorderState::Active
             || queue_count_ >= queue_capacity_) {
             ++record_dropped_;
+            ++session_record_dropped_;
             return;
         }
         const auto tail = (queue_head_ + queue_count_) % kRecorderQueueDepth;
@@ -364,17 +375,23 @@ inline void Recorder::run(std::stop_token token) {
         }
         drain_queue();
         if (state_.load(std::memory_order_acquire) == RecorderState::Active) {
+            core::Result<void> flush_result{};
             if (up_writer_ != nullptr) {
-                (void)up_writer_->flush();
+                flush_result = up_writer_->flush();
             }
-            if (down_writer_ != nullptr) {
-                (void)down_writer_->flush();
+            if (flush_result && down_writer_ != nullptr) {
+                flush_result = down_writer_->flush();
             }
-            const auto now = core::now_ns();
-            if (now - last_manifest_ns_
-                >= static_cast<std::int64_t>(manifest_interval_ms_) * 1'000'000) {
-                update_manifest();
-                last_manifest_ns_ = now;
+            if (!flush_result) {
+                fail_session(flush_result.error());
+            } else {
+                const auto now = core::now_ns();
+                if (now - last_manifest_ns_
+                    >= static_cast<std::int64_t>(manifest_interval_ms_) * 1'000'000) {
+                    if (update_manifest()) {
+                        last_manifest_ns_ = now;
+                    }
+                }
             }
         }
         lock.lock();
@@ -417,13 +434,13 @@ inline bool Recorder::write_item(const Item& item) {
 
     if (item.direction == DIRECTION_MARKER) {
         const auto payload = std::span<const std::byte>{item.payload.data(), item.size};
-        write_marker_to_both(item.marker, item.t_mono_ns, payload);
-        return true;
+        return write_marker_to_both(item.marker, item.t_mono_ns, payload);
     }
 
     Writer* writer = item.direction == DIRECTION_UP ? up_writer_.get() : down_writer_.get();
     if (writer == nullptr) {
         ++record_dropped_;
+        ++session_record_dropped_;
         return true;
     }
     auto result = writer->write(record);
@@ -433,20 +450,22 @@ inline bool Recorder::write_item(const Item& item) {
     }
     if (item.direction == DIRECTION_UP) {
         ++up_records_;
-        manifest_.up_records = up_records_.load(std::memory_order_relaxed);
+        ++session_up_records_;
+        manifest_.up_records = session_up_records_.load(std::memory_order_relaxed);
         manifest_.up_bytes += item.size;
     } else {
         ++down_records_;
-        manifest_.down_records = down_records_.load(std::memory_order_relaxed);
+        ++session_down_records_;
+        manifest_.down_records = session_down_records_.load(std::memory_order_relaxed);
         manifest_.down_bytes += item.size;
     }
     return true;
 }
 
-inline void Recorder::write_marker_to_both(
+inline bool Recorder::write_marker_to_both(
     Marker marker, std::int64_t t_mono_ns, std::span<const std::byte> payload) {
     if (marker == MARKER_NONE) {
-        return;
+        return true;
     }
     ::teleop::record::Record record;
     record.set_t_mono_ns(t_mono_ns);
@@ -461,7 +480,7 @@ inline void Recorder::write_marker_to_both(
     auto down_result = down_writer_ != nullptr ? down_writer_->write(record) : core::Result<void>{};
     if (!up_result || !down_result) {
         fail_session(!up_result ? up_result.error() : down_result.error());
-        return;
+        return false;
     }
     ++markers_;
 
@@ -471,6 +490,7 @@ inline void Recorder::write_marker_to_both(
             manifest_.gaps.push_back(GapEntry{t_mono_ns, std::string{marker_name(marker)}});
         }
     }
+    return true;
 }
 
 inline bool Recorder::start_session(RecorderStartConfig config) {
@@ -504,6 +524,11 @@ inline bool Recorder::start_session(RecorderStartConfig config) {
 
     up_writer_ = std::move(up_writer);
     down_writer_ = std::move(down_writer);
+    session_up_records_.store(0, std::memory_order_relaxed);
+    session_down_records_.store(0, std::memory_order_relaxed);
+    session_up_dropped_.store(0, std::memory_order_relaxed);
+    session_down_dropped_.store(0, std::memory_order_relaxed);
+    session_record_dropped_.store(0, std::memory_order_relaxed);
     manifest_ = Manifest{};
     manifest_path_ = session_dir + "/manifest.json";
     manifest_.session_id = std::filesystem::path{session_dir}.filename().string();
@@ -543,7 +568,10 @@ inline void Recorder::stop_session() {
         return;
     }
 
-    write_marker_to_both(MARKER_RECORD_STOPPED, core::now_ns(), {});
+    if (!write_marker_to_both(MARKER_RECORD_STOPPED, core::now_ns(), {})) {
+        return;
+    }
+
     core::Error first_error{};
     bool has_error = false;
     if (up_writer_ != nullptr) {
@@ -562,40 +590,49 @@ inline void Recorder::stop_session() {
     }
     up_writer_.reset();
     down_writer_.reset();
-    manifest_.up_records = up_records_.load(std::memory_order_relaxed);
-    manifest_.down_records = down_records_.load(std::memory_order_relaxed);
-    manifest_.up_dropped = up_dropped_.load(std::memory_order_relaxed);
-    manifest_.down_dropped = down_dropped_.load(std::memory_order_relaxed);
-    manifest_.record_dropped = record_dropped_.load(std::memory_order_relaxed);
+    manifest_.up_records = session_up_records_.load(std::memory_order_relaxed);
+    manifest_.down_records = session_down_records_.load(std::memory_order_relaxed);
+    manifest_.up_dropped = session_up_dropped_.load(std::memory_order_relaxed);
+    manifest_.down_dropped = session_down_dropped_.load(std::memory_order_relaxed);
+    manifest_.record_dropped = session_record_dropped_.load(std::memory_order_relaxed);
     manifest_.state = has_error ? "error" : "finalized";
-    if (!write_manifest(manifest_path_, manifest_)) {
-        ++write_errors_;
-    } else {
+
+    const bool manifest_ok = write_manifest(manifest_path_, manifest_).has_value();
+    if (manifest_ok) {
         ++manifest_updates_;
-    }
-    if (has_error) {
+    } else {
         ++write_errors_;
-        set_error_code(error_code_from_errno(first_error.sys_errno, RecorderErrorCode::Write));
-        set_state(RecorderState::Error, "writer close failed");
+    }
+
+    if (has_error || !manifest_ok) {
+        if (has_error) {
+            ++write_errors_;
+            set_error_code(error_code_from_errno(first_error.sys_errno, RecorderErrorCode::Write));
+        } else {
+            set_error_code(RecorderErrorCode::Write);
+        }
+        set_state(
+            RecorderState::Error,
+            has_error ? "writer close failed" : "final manifest write failed");
     } else {
         set_error_code(RecorderErrorCode::None);
         set_state(RecorderState::Inactive);
     }
 }
 
-inline void Recorder::update_manifest() {
-    manifest_.up_records = up_records_.load(std::memory_order_relaxed);
-    manifest_.down_records = down_records_.load(std::memory_order_relaxed);
-    manifest_.up_dropped = up_dropped_.load(std::memory_order_relaxed);
-    manifest_.down_dropped = down_dropped_.load(std::memory_order_relaxed);
-    manifest_.record_dropped = record_dropped_.load(std::memory_order_relaxed);
-    if (!write_manifest(manifest_path_, manifest_)) {
-        ++write_errors_;
-        set_error_code(RecorderErrorCode::Write);
-        set_state(RecorderState::Error, "manifest write failed");
-    } else {
-        ++manifest_updates_;
+inline bool Recorder::update_manifest() {
+    manifest_.up_records = session_up_records_.load(std::memory_order_relaxed);
+    manifest_.down_records = session_down_records_.load(std::memory_order_relaxed);
+    manifest_.up_dropped = session_up_dropped_.load(std::memory_order_relaxed);
+    manifest_.down_dropped = session_down_dropped_.load(std::memory_order_relaxed);
+    manifest_.record_dropped = session_record_dropped_.load(std::memory_order_relaxed);
+    auto result = write_manifest(manifest_path_, manifest_);
+    if (!result) {
+        fail_session(result.error());
+        return false;
     }
+    ++manifest_updates_;
+    return true;
 }
 
 inline void Recorder::fail_session(const core::Error& error) {
@@ -604,6 +641,8 @@ inline void Recorder::fail_session(const core::Error& error) {
     const std::string text =
         std::string{core::error_code_name(error.code)} + ":" + std::string{error.context};
     manifest_.state = "error";
+    set_state(RecorderState::Error, text);
+
     if (up_writer_ != nullptr) {
         (void)up_writer_->close();
     }
@@ -612,7 +651,7 @@ inline void Recorder::fail_session(const core::Error& error) {
     }
     up_writer_.reset();
     down_writer_.reset();
-    (void)write_manifest(manifest_path_, manifest_);
+
     std::size_t dropped = 0;
     {
         std::lock_guard lock{queue_mutex_};
@@ -622,7 +661,17 @@ inline void Recorder::fail_session(const core::Error& error) {
         queue_depth_.store(0, std::memory_order_relaxed);
     }
     record_dropped_ += dropped;
-    set_state(RecorderState::Error, text);
+    session_record_dropped_ += dropped;
+    manifest_.up_records = session_up_records_.load(std::memory_order_relaxed);
+    manifest_.down_records = session_down_records_.load(std::memory_order_relaxed);
+    manifest_.up_dropped = session_up_dropped_.load(std::memory_order_relaxed);
+    manifest_.down_dropped = session_down_dropped_.load(std::memory_order_relaxed);
+    manifest_.record_dropped = session_record_dropped_.load(std::memory_order_relaxed);
+    if (!write_manifest(manifest_path_, manifest_)) {
+        ++write_errors_;
+    } else {
+        ++manifest_updates_;
+    }
 }
 
 inline void Recorder::set_error_code(RecorderErrorCode code) noexcept {

@@ -796,14 +796,36 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (::unlink(options.socket_path.c_str()) != 0 && errno != ENOENT) {
-        std::fprintf(stderr, "cannot remove stale socket: %s\n", std::strerror(errno));
-        return 2;
-    }
-
     auto address = link::UnixAddress::path(options.socket_path);
     if (!address) {
         std::fprintf(stderr, "bad socket path: %s\n", options.socket_path.c_str());
+        return 2;
+    }
+
+    struct stat socket_stat {};
+    if (::lstat(options.socket_path.c_str(), &socket_stat) == 0) {
+        if (!S_ISSOCK(socket_stat.st_mode)) {
+            std::fprintf(
+                stderr, "refusing to remove non-socket path: %s\n", options.socket_path.c_str());
+            return 2;
+        }
+        auto probe = link::Socket::connect(*address);
+        if (probe) {
+            std::fprintf(
+                stderr, "refusing to remove live socket: %s\n", options.socket_path.c_str());
+            return 2;
+        }
+        if (probe.error().sys_errno != ECONNREFUSED && probe.error().sys_errno != ENOENT) {
+            std::fprintf(
+                stderr, "cannot probe socket path: %s\n", std::strerror(probe.error().sys_errno));
+            return 2;
+        }
+        if (::unlink(options.socket_path.c_str()) != 0) {
+            std::fprintf(stderr, "cannot remove stale socket: %s\n", std::strerror(errno));
+            return 2;
+        }
+    } else if (errno != ENOENT) {
+        std::fprintf(stderr, "cannot stat socket path: %s\n", std::strerror(errno));
         return 2;
     }
 

@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -161,6 +162,63 @@ TEST(Config, RejectsInvalidValues) {
     auto empty_socket = core::parse_config_text("[ipc]\nsocket_path = \"\"\n", paths, &detail);
     EXPECT_FALSE(empty_socket.has_value());
     EXPECT_FALSE(detail.empty());
+}
+
+TEST(Config, RejectsWrongValueTypes) {
+    const auto paths = make_paths();
+    std::string detail;
+
+    auto wrong_id = core::parse_config_text("[mqtt]\nclient_id = 2\n", paths, &detail);
+    EXPECT_FALSE(wrong_id.has_value());
+    EXPECT_NE(detail.find("mqtt.client_id"), std::string::npos);
+
+    detail.clear();
+    auto wrong_rate = core::parse_config_text("[ipc]\ndown_hz = \"75\"\n", paths, &detail);
+    EXPECT_FALSE(wrong_rate.has_value());
+    EXPECT_NE(detail.find("ipc.down_hz"), std::string::npos);
+
+    detail.clear();
+    auto wrong_section = core::parse_config_text("mqtt = 1\n", paths, &detail);
+    EXPECT_FALSE(wrong_section.has_value());
+}
+
+TEST(Config, ExplicitMissingFileFails) {
+    TempDir temp;
+    const auto paths = make_paths();
+
+    auto optional =
+        core::load_config_file((temp.path() / "missing.toml").string(), paths, nullptr, true);
+    ASSERT_TRUE(optional.has_value());
+
+    auto explicit_path =
+        core::load_config_file((temp.path() / "missing.toml").string(), paths, nullptr, false);
+    EXPECT_FALSE(explicit_path.has_value());
+}
+
+TEST(Config, SnapshotAndRestoreTextFile) {
+    TempDir temp;
+    const auto path = (temp.path() / "state" / "client_id").string();
+
+    std::filesystem::create_directories(temp.path() / "state");
+    auto missing = core::snapshot_text_file(path);
+    ASSERT_TRUE(missing.has_value());
+    EXPECT_FALSE(missing->exists);
+    ASSERT_TRUE(core::restore_text_file(path, *missing).has_value());
+    EXPECT_FALSE(std::filesystem::exists(path));
+
+    {
+        std::ofstream out{path};
+        out << "2\n";
+    }
+    auto original = core::snapshot_text_file(path);
+    ASSERT_TRUE(original.has_value());
+    ASSERT_TRUE(original->exists);
+    EXPECT_EQ(original->content, "2\n");
+
+    ASSERT_TRUE(core::restore_text_file(path, core::TextFileSnapshot{true, "1\n"}).has_value());
+    std::ifstream in{path};
+    std::string restored{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(restored, "1\n");
 }
 
 TEST(Config, RejectsMalformedToml) {

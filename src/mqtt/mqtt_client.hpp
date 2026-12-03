@@ -112,6 +112,11 @@ public:
 
     [[nodiscard]] std::string_view client_id() const noexcept { return desired_client_id_; }
 
+    // 每次销毁 Paho 句柄递增；节点用它确认旧连接已退役。
+    [[nodiscard]] std::uint64_t generation() const noexcept {
+        return generation_.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] Stats stats() const;
 
     [[nodiscard]] std::int64_t next_wakeup_ns() const;
@@ -497,10 +502,34 @@ inline void MqttClient::on_disconnect_failure(void* context, MQTTAsync_failureDa
     }
 }
 
-inline void MqttClient::on_subscribe_success(void* context, MQTTAsync_successData*) {
+inline void MqttClient::on_subscribe_success(void* context, MQTTAsync_successData* response) {
     MqttClient* self = nullptr;
-    if (context_is_current(context, self)) {
+    if (!context_is_current(context, self)) {
+        return;
+    }
+
+    bool all_granted = response != nullptr;
+    if (all_granted && !self->subscriptions_.empty()) {
+        if (self->subscriptions_.size() == 1) {
+            all_granted = response->alt.qos >= 0 && response->alt.qos <= 2;
+        } else if (response->alt.qosList == nullptr) {
+            all_granted = false;
+        } else {
+            for (std::size_t i = 0; i < self->subscriptions_.size(); ++i) {
+                const int granted = response->alt.qosList[i];
+                if (granted < 0 || granted > 2) {
+                    all_granted = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (all_granted) {
         self->subscribe_ok_.store(true, std::memory_order_release);
+    } else {
+        self->last_error_.store(0x80, std::memory_order_relaxed);
+        self->subscribe_fail_.store(true, std::memory_order_release);
     }
 }
 
@@ -683,6 +712,9 @@ inline void MqttClient::handle_lost(std::int64_t now_ns) {
     connected_.store(false, std::memory_order_release);
     subscribed_.store(false, std::memory_order_release);
     need_subscribe_ = false;
+    // Clean-session reconnect 不会清掉 Paho 尚未提交的 publish 请求；退役旧句柄，
+    // 避免旧 UI 指令在重连后发出。正常连接上的发布不受影响。
+    destroy_handle();
     state_ = State::WaitRetry;
     schedule_retry(now_ns);
 }

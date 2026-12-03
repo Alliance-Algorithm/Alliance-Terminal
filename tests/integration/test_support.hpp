@@ -32,6 +32,31 @@ inline std::int64_t now_ns() {
         .count();
 }
 
+inline void stop_process(pid_t pid, int grace_ms = 1000) {
+    if (pid <= 0) {
+        return;
+    }
+    (void)::kill(pid, SIGTERM);
+    const auto deadline = now_ns() + static_cast<std::int64_t>(grace_ms) * 1'000'000;
+    while (now_ns() < deadline) {
+        int status = 0;
+        const pid_t result = ::waitpid(pid, &status, WNOHANG);
+        if (result == pid) {
+            return;
+        }
+        if (result < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return;
+        }
+        wait_ms(5);
+    }
+    (void)::kill(pid, SIGKILL);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
+
 inline int free_tcp_port() {
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
@@ -141,12 +166,8 @@ public:
     }
 
     void stop() {
-        if (pid_ > 0) {
-            (void)::kill(pid_, SIGTERM);
-            int status = 0;
-            (void)::waitpid(pid_, &status, 0);
-            pid_ = -1;
-        }
+        stop_process(pid_);
+        pid_ = -1;
     }
 
     [[nodiscard]] pid_t pid() const { return pid_; }
@@ -241,12 +262,8 @@ public:
     }
 
     void stop() {
-        if (pid_ > 0) {
-            (void)::kill(pid_, SIGTERM);
-            int status = 0;
-            (void)::waitpid(pid_, &status, 0);
-            pid_ = -1;
-        }
+        stop_process(pid_);
+        pid_ = -1;
     }
 
     [[nodiscard]] int port() const { return port_; }

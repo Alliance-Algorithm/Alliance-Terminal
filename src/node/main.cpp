@@ -230,7 +230,7 @@ int main(int argc, char** argv) {
             cli.config_path.empty() ? paths.config_file : cli.config_path;
 
         std::string detail;
-        auto loaded = core::load_config_file(config_path, paths, &detail);
+        auto loaded = core::load_config_file(config_path, paths, &detail, cli.config_path.empty());
         if (!loaded) {
             core::log_error(core::kLogConfig, "load failed path={} reason={}", config_path, detail);
             return shutdown(2);
