@@ -2,11 +2,11 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v0.3（决策稿） |
-| 日期 | 2026-11-20 |
-| 状态 | 环境决策已定；**本文不包含 Dockerfile**，只定义"要什么、为什么、怎么验收" |
+| 文档版本 | v0.4（B5b 落地） |
+| 日期 | 2026-12-04 |
+| 状态 | 环境已落地：`dev` 镜像包含 GUI 依赖；VS Code / 终端均可挂宿主显示，硬件验收留目标机 |
 | 适用范围 | 本仓库的开发、单测、集成测试、CI；含 RMCS 终端桥的 socket 部署 |
-| 关联文档 | `teleop-client-architecture.md`（v1.6）、`ipc-protocol.md`（v1.0） |
+| 关联文档 | `teleop-client-architecture.md`（v1.14）、`ipc-protocol.md`（v1.1） |
 
 ---
 
@@ -75,7 +75,10 @@
 | 22.04 | 24.04 | ⚠️ 可编译、可跑单测；GUI 与硬解**不保证** |
 | 其他发行版 | 24.04 | ⚠️ 同上，需自行验证 |
 
-如果开发机不是 24.04：要么升级，要么接受"只用于编译与单测"。
+如果开发机不是 24.04：要么升级，要么接受"编译、单测与软件 GUI；硬解不保证"。
+
+当前开发机是 Ubuntu 26.04，且**没有 `/dev/dri`**：24.04 容器可用于编译、测试和软件渲染 GUI；
+VA-API 硬解验收必须换到 24.04 + `/dev/dri` 的目标机。
 
 ### 2.3 与主文档的三处差异（以本文为准）
 
@@ -326,6 +329,8 @@ terminal_bridge:
 | 6 | `fc-list :lang=zh` | 非空 | 装 `fonts-noto-cjk` |
 | 7 | GL 渲染器（`glxinfo -B` 或 eglinfo） | 宿主 GPU，**不是 llvmpipe** | 检查 `/dev/dri` 与组权限 |
 
+> 当前 26.04 开发机没有 `/dev/dri`：第 1、7 项预期失败，只能做软件 GUI；这是已知限制，不是镜像问题。
+
 > 第 3 项基本可以关闭：`qml6glsink` 在 GStreamer Good 插件包里，Ubuntu 打包为 `gstreamer1.0-qt6`；但 AppImage 里 Qt 与 GStreamer 的 GL 上下文共享仍需实测，fallback 保留。
 
 ---
@@ -349,7 +354,8 @@ terminal_bridge:
 | 交付物 | 内容 |
 |---|---|
 | `docker/Dockerfile` | `base` / `dev` / `ci` 三阶段 |
-| `scripts/dev-shell.sh` | 带全部挂载与参数的启动脚本 |
+| `docker/dev-shell.sh` | 带 `--gui` 挂载与参数的启动脚本 |
+| `scripts/gui-smoke.sh` + `tools/gui-smoke.qml` | Qt Quick 显示验证 |
 | `docker-compose.yml` | 故障注入用三服务编排 |
 | `.devcontainer/devcontainer.json` | IDE 集成 |
 | `.github/workflows/ci.yml` | 矩阵构建、sanitizer、fuzz、Release |
@@ -372,7 +378,7 @@ terminal_bridge:
 | 9 | 架构 | 仅 **amd64** | 目标硬件即 x86_64 |
 | 10 | 部署 | **不带容器** | 驱动、systemd、运维成本 |
 | 11 | protobuf | 发行版 3.21 | 满足对端 ≥3.15 |
-| 12 | 开发机 26.04 / 容器 24.04 | **容器只做编译与测试，GUI 在宿主跑** | 版本不一致时 GUI 与硬解有真实风险，见 §12 |
+| 12 | 开发机 26.04 / 容器 24.04 | **GUI 可在容器里软件渲染**；硬解验收在 24.04 目标机 | 兼顾开发效率与 ABI 真实性，见 §12 |
 | 13 | 发布基线 | **最低 Ubuntu 24.04** | glibc 版本决定产物能否运行 |
 | 14 | 无硬解的机器 | **允许启动**，降级软解 + 显式警告 | 使用者机器未知，不能拒绝启动 |
 
@@ -400,8 +406,9 @@ terminal_bridge:
 
 ### 12.3 因此怎么用容器
 
-- **容器只做编译 / 单测 / 集成 / CI**：没有版本不一致的问题。
-- **要跑 GUI + 硬解**：把镜像换成与宿主一致的 26.04，或者干脆在宿主上跑（推荐，最省事）。
+- **容器做编译 / 单测 / 集成 / CI**：没有版本不一致的问题。
+- **GUI 开发**：24.04 容器挂宿主 X11/Wayland，软件渲染即可；Qt/GStreamer/字体都在镜像里。
+- **硬解验收**：必须在 24.04 + `/dev/dri` 目标机用同一镜像；不要在 26.04 宿主上挂 GPU 后判断 VA-API 结果。
 - **出包用 24.04**：glibc 版本决定产物能跑在哪些机器上——在 26.04 上编出来的二进制，到 24.04 / 22.04 上会直接起不来（`GLIBC_2.xx not found`）。
 
 ### 12.4 10 分钟自检（在宿主上跑）
@@ -430,3 +437,70 @@ docker run --rm -it --network=host \
 | Qt | AppImage 内打包 Qt 与平台插件（`libqxcb.so` + `libqwayland*.so`） |
 | 硬解缺失 | **允许启动**，降级软解 + 显式警告（1080p60 可能卡） |
 | 承诺范围 | Ubuntu 24.04+ / Fedora / Arch；KDE / GNOME / XFCE；X11 与 Wayland |
+
+
+---
+
+## 13. B5b 落地（2026-12-04）
+
+### 13.1 镜像
+
+- 不新增 `gui` 阶段；GUI 依赖直接并入 `dev`，`ci` 保持精简：
+  - Qt 6.4：`qt6-base-dev`、`qt6-declarative-dev`、`qt6-quick3d-dev`、`qt6-charts-dev`；
+  - QML：Quick、Controls、Layouts、Dialogs、Shapes、Templates、Charts；
+  - GStreamer 1.24：tools、base/good/bad/libav/vaapi、开发头文件；
+  - VA-API：`libva-dev`、`vainfo`、`mesa-utils`、`libgl1-mesa-dri`；
+  - 中文字体：`fonts-noto-cjk`；
+  - 平台插件：`qt6-qpa-plugins`（xcb）、`qt6-wayland`。
+
+### 13.2 启动方式
+
+终端：
+
+```bash
+./docker/dev-shell.sh --gui
+cmake --preset dev
+cmake --build --preset dev --target gui_smoke
+./scripts/gui-smoke.sh
+```
+
+`--gui` 会：
+
+- 挂 `/tmp/.X11-unix`（存在时）；
+- 挂 `$XDG_RUNTIME_DIR`（Wayland/DBus）；
+- 透传 `DISPLAY` / `WAYLAND_DISPLAY` / `XAUTHORITY` / `DBUS_SESSION_BUS_ADDRESS`；
+- `dev-shell` 自动选择 `xcb` 或 `wayland`；`.devcontainer` 默认 `wayland`；可用 `TELEOP_QT_PLATFORM` 覆盖；
+- 有 `/dev/dri` 时自动挂设备并按节点 gid 加组；
+- 没有 `/dev/dri` 时打印警告并使用软件渲染；
+- `--gpu` 强制要求 `/dev/dri`，缺失直接失败。
+
+24.04 + GPU 目标机：
+
+```bash
+./docker/dev-shell.sh --gui --gpu
+```
+
+VS Code 的 GPU 验收需要在该目标机的 `runArgs` 中加 `--device=/dev/dri` 和对应的
+`render/video` gid；默认配置不挂 DRI，避免无 GPU 宿主起不来。
+
+VS Code：
+
+- `.devcontainer/devcontainer.json` 已包含 X11/Wayland/D-Bus 挂载和环境变量；
+- 修改后执行 **Dev Containers: Rebuild Container**；
+- 在集成终端运行 `./scripts/gui-smoke.sh`，或执行任务 **GUI smoke (container)**；
+- 默认不自动弹窗。
+- X11-only 宿主：在 devcontainer 中增加 `/tmp/.X11-unix` 挂载并设 `QT_QPA_PLATFORM=xcb`。
+
+### 13.3 当前验收状态
+
+| 项 | 当前 26.04 宿主 | 24.04 + `/dev/dri` 目标机 |
+|---|---|---|
+| 容器构建 | ✅ | ✅ |
+| Qt/QML 软件窗口 | ✅ | ✅ |
+| VA/GStreamer 插件包 | ✅ 已安装 | ✅ |
+| `gst-inspect-1.0 vah265dec` | ❌ 无 DRI 时插件 0 features | 待验收 |
+| `vainfo` | ❌ 无设备 | 待验收 |
+| 非 llvmpipe | ❌ 软件 | 待验收 |
+| 1080p60 / 硬解延迟 | ❌ 不做 | 待验收 |
+
+> B5b 的“代码/软件路径”已完成；硬件验收项明确留到目标机，不阻塞 M0/M3 的软件开发。

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# 在 GUI 容器里启动一个最小 Qt Quick 窗口，用于验证显示转发。
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+for preset in dev ci release; do
+    binary="$root/build/$preset/tools/gui_smoke/gui-smoke"
+    if [ -x "$binary" ]; then
+        exec "$binary" "$@"
+    fi
+done
+
+qml_bin=${QML_BIN:-}
+if [ -z "$qml_bin" ]; then
+    for candidate in qml qml6 /usr/lib/qt6/bin/qml; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            qml_bin=$(command -v "$candidate")
+            break
+        fi
+        if [ -x "$candidate" ]; then
+            qml_bin=$candidate
+            break
+        fi
+    done
+fi
+
+if [ -z "$qml_bin" ]; then
+    echo "error: gui-smoke is not built and no Qt qml runtime was found" >&2
+    echo "build with: cmake --preset dev && cmake --build --preset dev --target gui_smoke" >&2
+    exit 2
+fi
+
+exec "$qml_bin" "$root/tools/gui-smoke.qml" "$@"

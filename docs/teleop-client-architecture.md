@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v1.13 |
+| 文档版本 | v1.14 |
 | 状态 | **架构封板**（第 19 节仅剩外部对接信息，不阻塞实现） |
 | 日期 | 2026-12-04 |
 | 目标平台 | Linux x86_64 桌面（笔记本 / NUC），X11 与 Wayland |
@@ -1401,8 +1401,8 @@ CI 额外跑 ASan/UBSan/TSan。
 | 项 | 结论 |
 |---|---|
 | 基线 | **Ubuntu 24.04**（GStreamer 1.24 / protobuf 3.21 / Qt 6.4） |
-| 硬性前提 | 容器与**宿主同发行版**（Mesa/libva ABI）；容器内 **uid = 宿主 uid**；**挂宿主 `/dev/dri` 与 `dri` 驱动，容器不装驱动** |
-| 必须参数 | `--network=host`（否则 netns 的 `rmem_max` 默认 208 KB 会卡死 60 fps 收包）、`ipc=host`、`--device /dev/dri`、`--group-add <render gid>` |
+| 硬性前提 | **GPU/硬解**：容器与宿主同发行版（Mesa/libva ABI）、挂 `/dev/dri`、容器不装驱动；**软件 GUI**：同 uid + 宿主显示 socket，可跨发行版 |
+| 必须参数 | `--network=host`（否则 netns 的 `rmem_max` 默认 208 KB 会卡死 60 fps 收包）、`--shm-size=1g`；GPU 目标另加 `--device` 与 `--group-add <render gid>` |
 | 绝对不要 | **设 CPU 配额**（CFS quota 会 throttle，最坏 100 ms） |
 | 部署 | **不带容器**：裸机 + systemd + `.deb`/AppImage |
 
@@ -1591,3 +1591,4 @@ DCO（不用 CLA）；SPDX 头 + `REUSE.toml`；README 双语；`ipc-protocol.md
 | v1.11 | 2026-12-03 | **B4b 回填**：`ui_link.proto` 定稿；`UiHealth` 增加 `ipc_reconnects/record_queue_depth/record_dropped/ui_tx_dropped`；`UiRecordState.active` 在 starting/stopping 期间保持 true；`SET_CLIENT_ID` 改为先持久化、再停录（失败回滚），延迟 ack |
 | v1.12 | 2026-12-04 | **PR #2 审查回填**：`SET_CLIENT_ID` result 8 限定为 ACK 前持久化/准备失败；ACK 后重连失败走 health/日志；旧 Paho 句柄退役前保持 `WaitingRetire`，拒绝 START/PUBLISH；状态文件失败回滚原内容/不存在状态；UI 可靠 ACK/RecordState 走有界队列，UI 数据在控制队列清空前不发 |
 | v1.13 | 2026-12-04 | **PR #2 第二轮审查回填**：manifest 区分未替换/已替换未同步；reader 保留 zstd 帧结束状态；Recorder 在 Error 下拒绝重复 STOP；Paho 销毁后台化并门控重连；MQTT 改逐主题订阅消除 `qosList` 长度依赖；补充回滚失败为尽力而为的语义 |
+| v1.14 | 2026-12-04 | **B5b 回填**：GUI 依赖并入 24.04 `dev` 镜像；软件 GUI 可跨发行版运行，硬解仍要求宿主/容器同发行版与 `/dev/dri`；补 `--shm-size` 参数 |

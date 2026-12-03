@@ -22,14 +22,14 @@ RoboMaster 自定义终端的操作端：把 RMCS 的控制数据经 MQTT 送进
 
 ## 当前进度
 
-- B0、B1、B5a、B2、B2b、B3、**B4a、B4b** 已完成；
+- B0、B1、B5a、B2、B2b、B3、**B4a、B4b**、**B5b 开发容器** 已完成；
 - `teleop-node` 已可运行：IPC ↔ MQTT ↔ 录制 + 单 UI 展示/控制链路打通，`sim-demo.sh` 默认跑全链路；
 - `uilink` 已可用：23 路下行、1 Hz 健康、录制启停、7 条指令、clientID 运行期修改；
 - I0 的 Link、组件、`launch-rmcs` 级和 60 B/600 s 延迟基线已通过；
 - **I0 runtime / 桥 D5 因 RMCS 运行时控制和下游消费未完成而暂时挂起**；
-- 下一阶段 B5b GUI/GPU 容器与 M0 视频 spike；
+- 下一阶段 M0 图传 spike；
 - 当前延迟基线：不绑核 p50 0.137 ms、p99 0.282 ms、p99.9 0.452 ms；绑核会放大尾部；
-- B5b GUI/GPU 容器尚未开始；
+- 24.04 GUI 开发容器已可用（Qt/GStreamer/VA-API + `--gui`）；硬件验收留 24.04 + `/dev/dri` 目标机；
 - 详细状态见[施工计划](docs/teleop-client-implementation-plan.md)，延迟结果见[延迟测试报告](docs/latency-test-report.md)。
 
 ## 通信结构
@@ -78,7 +78,7 @@ Topic 固定 32 个（上行 1–9、下行 10–32），名字与官方协议�
 | 阶段 | 内容 | 用途 |
 |---|---|---|
 | `base` | 编译工具链、protobuf、GTest、ccache、zstd | 公共底座 |
-| `dev` | 加 gdb、clangd、clang-format、**zsh + oh-my-zsh**、mosquitto | 日常开发 |
+| `dev` | 加 gdb、clangd、clang-format、**zsh + oh-my-zsh**、mosquitto、**Qt 6.4 / GStreamer 1.24 / VA-API**、CJK 字体 | 完整开发（含 GUI） |
 | `ci` | 底座 + mosquitto | CI |
 
 ### 第一次：构建镜像
@@ -105,7 +105,41 @@ APT_MIRROR=http://mirrors.aliyun.com/ubuntu ./docker/build.sh dev
 ```
 
 VS Code：装 **Dev Containers** 扩展 → `Ctrl+Shift+P` → **Reopen in Container**。
-配置在 `.devcontainer/devcontainer.json`，自动用 `dev` 阶段、同路径挂载、装 clangd/CMake 扩展。
+配置在 `.devcontainer/devcontainer.json`，自动用 `dev` 阶段、同路径挂载、装 clangd/CMake 扩展，并把宿主
+X11/Wayland 显示环境带进容器。
+
+### GUI：在容器里启动窗口
+
+```bash
+# 终端：挂宿主显示；有 /dev/dri 时自动挂 GPU
+./docker/dev-shell.sh --gui
+
+# 容器内构建并启动一个最小 Qt Quick 窗口
+cmake --preset dev
+cmake --build --preset dev --target gui_smoke
+./scripts/gui-smoke.sh
+
+# 目标 24.04 + GPU 机器上强制要求硬解设备
+./docker/dev-shell.sh --gui --gpu
+```
+
+窗口跑在容器里，显示到宿主桌面；不是 VNC，也不是嵌套桌面。
+
+VS Code：重建容器后，在集成终端执行 `./scripts/gui-smoke.sh`，或运行
+**Tasks: Run Task → GUI smoke (container)**。默认**不会**在打开容器时自动弹窗。
+
+显示方式：
+
+- 终端 `dev-shell.sh --gui` 自动选择：有 X11 socket 用 `xcb`，否则用 Wayland；
+- VS Code devcontainer 默认 `wayland`（当前宿主没有 X11 socket）；
+- 强制指定：`TELEOP_QT_PLATFORM=xcb ./docker/dev-shell.sh --gui`。
+
+X11-only 宿主：在 `.devcontainer/devcontainer.json` 加 `/tmp/.X11-unix` 挂载，并把
+`QT_QPA_PLATFORM` 改为 `xcb`。
+
+当前宿主是 Ubuntu 26.04 且没有 `/dev/dri`，所以只能软件渲染；`vainfo` 和硬解验收要换到
+Ubuntu 24.04 + GPU 的目标机。`gst-inspect-1.0 vah265dec` 在没有 VA 设备时可能看不到元素，
+这是预期的。容器本身仍以 24.04 为基线。
 
 ### 在容器里编译与测试
 
@@ -144,7 +178,7 @@ ln -sfn build/dev/compile_commands.json compile_commands.json
 
 ## 本机构建（可选）
 
-不装 Docker 也能编，需要自己装依赖：
+不装 Docker 也能编 `teleop-node`，需要自己装依赖：
 
 ```bash
 sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtest-dev libpaho-mqtt-dev libspdlog-dev libzstd-dev libtomlplusplus-dev mosquitto mosquitto-clients
@@ -152,7 +186,8 @@ sudo apt install cmake ninja-build g++ protobuf-compiler libprotobuf-dev libgtes
 cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 ```
 
-> 本机和容器编出来的产物不要放进同一个 `build/`（原因见上表）。
+前端还需要 Qt 6.4+/GStreamer 1.24+/VA-API；建议直接用 24.04 开发容器，避免宿主包版本和
+目标机不一致。本机和容器编出来的产物不要放进同一个 `build/`（原因见上表）。
 
 ## 运行
 

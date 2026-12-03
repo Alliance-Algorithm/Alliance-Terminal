@@ -2,10 +2,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v1.17 |
-| 状态 | **施工中**（B0、B1、B5a、B2、B2b、B3、**B4a、B4b** 已完成；I0 Link/组件/launch 和 600 s 基线已通过，**runtime 因外部依赖挂起**；下一阶段 B5b / M0） |
+| 文档版本 | v1.18 |
+| 状态 | **施工中**（B0、B1、B5a、B2、B2b、B3、**B4a、B4b**、**B5b 代码** 已完成；I0 Link/组件/launch 和 600 s 基线已通过，**runtime 因外部依赖挂起**；下一阶段 M0） |
 | 日期 | 2026-12-04 |
-| 关联文档 | `teleop-client-architecture.md`（v1.13）、`custom-terminal-protocol.md`、`teleop-client-dev-environment.md`（v0.3）、`ipc-protocol.md`（v1.1）、`logging.md` |
+| 关联文档 | `teleop-client-architecture.md`（v1.14）、`custom-terminal-protocol.md`、`teleop-client-dev-environment.md`（v0.4）、`ipc-protocol.md`（v1.1）、`logging.md` |
 
 > 本文是"**怎么建**"的施工图：顺序、目录、批次、验收标准。
 > "**为什么这么设计**"在架构文档里，本文不重复。
@@ -19,7 +19,7 @@
 |---|---|
 | 施工顺序 | **先把 IPC 两端闭环，再做其余**：协议层 → IPC 库 → 客户端 IPC 策略 + 终端桥 → 两端联调 → 模拟器 → 通信进程的 MQTT/录制/UI；Qt 与视频放到 M0/M3 |
 | 批次 | **B0 ~ B5 + B2b + I0**；桥仓 D0–D5 是外部并行批次 |
-| 工期估算 | B0 0.5、B1 1.5、B5a 0.5、B2 1.5、B2b 1.5、I0 0.5–1、B3 1、B4 2.5（B4a/B4b 已完成）、B5b 0.5（客户端合计 6–7 天；桥仓约 3 天，并行） |
+| 工期估算 | B0 0.5、B1 1.5、B5a 0.5、B2 1.5、B2b 1.5、I0 0.5–1、B3 1、B4 2.5（B4a/B4b 已完成）、B5b 0.5（代码完成）（客户端合计 6–7 天；桥仓约 3 天，并行） |
 | 优先目标 | **先**让 `ipc_probe` ↔ 终端桥跑通 75/50 Hz、重连、故障注入；**再**用模拟器跑通 MQTT 端到端并落出 `mqtt_up.pb.zst` / `mqtt_down.pb.zst` |
 | v1 明确不做 | 3D 地图、键鼠输入、多客户端、音频、云端 |
 
@@ -41,7 +41,7 @@ B0 骨架
         └─► （B3 的 MQTT 侧也可以只依赖 rm_proto，但 IPC 两端优先）
 ```
 
-> **当前优先**：B4a/B4b 已完成（node/MQTT/录制/uilink/UI 指令/clientID）；I0 的 Link/组件/launch 级已通过，`rmcs-runtime` 运行时仍挂起；下一阶段 B5b GUI/GPU 容器与 M0 视频 spike。桥仓不是本计划的批次，D0–D5 见桥仓 `docs/design.md`。
+> **当前优先**：B4a/B4b、B5b 代码已完成（node/MQTT/录制/uilink/UI 指令/clientID + 24.04 GUI 开发容器）；I0 的 Link/组件/launch 级已通过，`rmcs-runtime` 运行时仍挂起；下一阶段 M0 视频 spike。桥仓不是本计划的批次，D0–D5 见桥仓 `docs/design.md`。
 
 **硬约束（每批都要守）**：
 
@@ -293,15 +293,15 @@ ctest -R 'frame|seqpacket|session|control_link|ipc_headers'
 | 估时 | 约 1–1.5 天 |
 | 不做 | 录制滚动保留、真实桥 TestSource 冒烟（等 I0）、Qt 前端本体 |
 
-### B5b GUI/GPU 容器（0.5 天，M0 之前做）
+### B5b GUI/GPU 容器（代码完成，硬件验收待目标机）
 
 | 项 | 内容 |
 |---|---|
-| 目标 | 容器里能跑 Qt 界面与 VA-API 硬解，供视频开发用 |
-| 前提 | 容器与宿主**同发行版**（Mesa / libva ABI 必须匹配）；宿主 `/dev/dri` 可用 |
-| 交付物 | `docker/Dockerfile` 的 `gui` 阶段（重装 Mesa/libva、挂 `/dev/dri`、Wayland/X11 socket）、`docker/dev-shell.sh --gui`、验证清单 |
-| 出口条件 | 容器内 `vainfo` 通过、渲染器不是 llvmpipe；`gst-inspect-1.0 vah265dec` 存在 |
-| 验收 | 按《开发容器设计文档》第 8 节清单跑一遍 |
+| 目标 | 24.04 `dev` 镜像包含 Qt/GStreamer/VA-API 依赖，容器内可启动 GUI 并显示到宿主；GPU 路径留目标机验收 |
+| 前提 | 软件 GUI 无 GPU 即可；硬解验收要求容器与宿主同为 24.04 且 `/dev/dri` 可用 |
+| 交付物 | `dev` 镜像的 GUI 依赖（不新增 gui stage）；`docker/dev-shell.sh --gui`；`devcontainer.json` 显示挂载；`gui_smoke` + `gui-smoke.qml`；验证清单 |
+| 出口条件 | **B5b-code**：24.04 容器软件 Qt/QML 窗口通过；`gui_smoke` 可运行；`dev-container` 可启动。**B5b-GPU**：`vainfo` 通过、非 llvmpipe、`vah265dec` 可用 |
+| 验收 | 当前 26.04 宿主只做软件路径；24.04 + `/dev/dri` 目标机做 GPU 项 |
 
 ---
 
@@ -366,11 +366,11 @@ ls ~/.local/share/teleop/sessions/*/   # 应有 mqtt_up.pb.zst / mqtt_down.pb.zs
 | I0 两端联调 | ⏸ 挂起 | 2026-11-22 | Link/组件/launch 和 60 B/600 s 基线已过；runtime 因 RMCS 运行时控制、下游 CustomByteBlock 消费未完成而挂起；恢复后补 root/权限/restart/慢消费者/两端计数 |
 | B3 模拟器 | ✅ 完成 | 2026-11-29 | `teleop_sim`（75 Hz UpData / 1 Hz Health / 收 50 Hz DownData / 断连·慢读·停发注入）+ `referee_sim`（Paho `MQTTAsync`，23 路下行 85 msg/s、8 路上行解码计数）+ `sim-demo.sh --dry-run`；容器内 `dev`/`ci` 全绿，CI 增加 5 s dry-run；图传模拟推迟到 M0 |
 | B4 通信进程 | ✅ 完成 | 2026-12-03 | **B4a+B4b 完成**：IPC ↔ MQTT ↔ 录制 + 单 UI 展示/控制；Hello/Ack、23 路单槽、Health、RecordState、7 条指令、录制控制、clientID 运行期切换；`dev`/`ci` 20/20；4 个集成测试；systemd 实机停启待宿主验收 |
-| B5b GUI/GPU 容器 | ⬜ 未开始 | — | M0 之前做 |
+| B5b GUI/GPU 容器 | 🟡 代码完成 | 2026-12-04 | `dev` 合并 Qt 6.4/GStreamer 1.24/VA-API；`--gui` + devcontainer 显示挂载；`gui_smoke` 软件窗口通过；`vainfo`/`vah265dec` 需 24.04 + `/dev/dri` 目标机验收 |
 
 > 状态用 ⬜ 未开始 / 🟡 进行中 / ✅ 完成 / ⏸ 挂起 / ⛔ 受阻。每批完成后在此追加一行结论（做了什么、没做什么、遗留什么）。
 >
-> B2 的协议与范围已在 v1.3 定稿并落地（代码见 `libs/teleop_ipc`）；B2b 已完成；I0 的非 runtime 部分已通过。终端桥另见其独立仓的文档，不计入本表。B3、B4a、B4b 已完成，下一阶段 B5b/M0；I0 runtime 等外部依赖完成后再恢复。
+> B2 的协议与范围已在 v1.3 定稿并落地（代码见 `libs/teleop_ipc`）；B2b 已完成；I0 的非 runtime 部分已通过。终端桥另见其独立仓的文档，不计入本表。B3、B4a、B4b、B5b 代码已完成，下一阶段 M0；I0 runtime 等外部依赖完成后再恢复。
 
 ### 9.1 延迟测量（2026-11-22）
 
@@ -444,8 +444,6 @@ RMCS 运行时控制负责人和下游 `CustomByteBlock` 消费组件尚未完�
 - 测试：`test_ui_server` 6 例（握手/单 UI/单槽/指令/延迟 ack/状态/版本）、`integration_ui_link`（真实 broker + referee-sim + node，覆盖数据下行、录制启停、MapClick 指令到 referee、clientID 切换/持久化/非法 ID）；`dev`/`ci` 20/20；
 - 未做：Qt 前端本体、录制滚动保留、真实桥 TestSource 冒烟、宿主 systemd 实机停启。
 
----
-
 ### 9.5 PR #2 CodeRabbit 修复（2026-12-04）
 
 - 逐条核对 PR #2 的 20 条 Major、25 条 Minor、1 条 Nitpick；结论和未修复项见 [CodeRabbit 修复记录](coderabbit-pr2-fixes.md)。
@@ -464,6 +462,16 @@ RMCS 运行时控制负责人和下游 `CustomByteBlock` 消费组件尚未完�
 - Paho 句柄销毁改后台线程，`retiring()` 门控重连和 `WaitingRetire`；MQTT 改逐主题订阅，不再读取无长度信息的 `qosList`。
 - UI 集成测试显式隔离 XDG 目录，等待 `active && session_dir` 后再注入写入故障；`test_config` 补缺失快照删除分支。
 - 架构文档补充切换期间 `PUBLISH` 返回 8、回滚恢复失败为尽力而为；`dev`/`ci` 20/20。
+
+### 9.7 B5b 落地（2026-12-04）
+
+- `docker/Dockerfile`：GUI 依赖并入 `dev`（Qt 6.4、QML、GStreamer 1.24、VA-API、CJK 字体、平台插件）；`ci` 不变；
+- `docker/dev-shell.sh`：`--gui` 挂 X11/Wayland/D-Bus，按需挂 `/dev/dri` 和 render/video gid；`--gpu` 强制要求 DRI；无 DRI 软件渲染；
+- `.devcontainer/devcontainer.json`：VS Code 容器带入 Wayland/X11 环境；默认不挂 GPU；
+- `tools/gui_smoke` + `tools/gui-smoke.qml` + `scripts/gui-smoke.sh`：最小 Qt Quick 窗口，验证容器内 GUI 显示；
+- 文档：`teleop-client-dev-environment.md` v0.4，明确 26.04 宿主软件路径、24.04 + `/dev/dri` 目标机 GPU 验收；
+- 验证：24.04 镜像构建成功；容器内 Qt Quick 软件窗口通过（`gui-smoke window ready`）；`gst-inspect-1.0 qml6glsink` 存在；当前无 `/dev/dri`，`vainfo`/`vah265dec` 留目标机；
+- 未做：M0 图传重组/解码、M3 前端业务、GPU 性能验收。
 
 ---
 
@@ -490,3 +498,4 @@ RMCS 运行时控制负责人和下游 `CustomByteBlock` 消费组件尚未完�
 | v1.15 | 2026-12-03 | **B4b 落地**：`ui_link.proto` 定稿；`UiServer`（单 UI/23 路单槽/1 Hz Health/RecordState/7 条指令/延迟 ack）；node 显式优先级；clientID UI 修改 + 持久化回滚；新增 `test_ui_server`、`integration_ui_link`；`dev`/`ci` 20/20；B4 完成 |
 | v1.16 | 2026-12-04 | **PR #2 审查修复**：修复 27 条必须项（配置类型、订阅校验、Paho 句柄退役、clientID/状态文件回滚、录制错误传播、UI socket/可靠控制队列、CMake 目标守卫等）；新增 [修复记录](coderabbit-pr2-fixes.md)；`dev`/`ci` 20/20；19 条可选项保留并标注“仅代码审查，未具体实测” |
 | v1.17 | 2026-12-04 | **PR #2 第二轮审查修复**：第二轮的 12 条（6 Major/5 Minor/1 Nitpick）全部处理；manifest 替换状态、zstd 帧结束、Recorder Error、Paho 后台退役、逐主题订阅、XDG 测试隔离等；`dev`/`ci` 20/20 |
+| v1.18 | 2026-12-04 | **B5b 代码落地**：GUI 依赖并入 24.04 `dev` 镜像；`dev-shell.sh --gui`；devcontainer 显示挂载；`gui_smoke` + `gui-smoke.qml`；软件 Qt 窗口通过；GPU 验收留 24.04 + `/dev/dri` 目标机 |

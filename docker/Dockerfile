@@ -1,7 +1,7 @@
 #
 # 构建/测试用镜像。三个阶段：
 #   base  编译与测试所需的全部依赖
-#   dev   日常开发（加调试器、格式化工具、本地 MQTT broker）
+#   dev   完整开发（调试器、格式化工具、本地 broker、Qt/GStreamer/VA-API）
 #   ci    CI 用（只多一个 broker，供集成测试）
 #
 # 目标基线：Ubuntu 24.04（protobuf 3.21 / GCC 13）。
@@ -58,9 +58,47 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         clang-format \
         clangd \
+        fonts-noto-cjk \
         gdb \
+        gstreamer1.0-gl \
+        gstreamer1.0-libav \
+        gstreamer1.0-qt6 \
+        gstreamer1.0-plugins-bad \
+        gstreamer1.0-plugins-base \
+        gstreamer1.0-plugins-good \
+        gstreamer1.0-tools \
+        gstreamer1.0-x \
+        gstreamer1.0-vaapi \
+        libgstreamer-plugins-base1.0-dev \
+        libgstreamer1.0-dev \
+        libgl1-mesa-dri \
+        libva-dev \
+        mesa-utils \
         mosquitto \
         mosquitto-clients \
+        qml6-module-qt-labs-platform \
+        qml6-module-qtcharts \
+        qml6-module-qtquick \
+        qml6-module-qtquick-controls \
+        qml6-module-qtquick-dialogs \
+        qml6-module-qtquick-layouts \
+        qml6-module-qtquick-nativestyle \
+        qml6-module-qtquick-shapes \
+        qml6-module-qtquick-templates \
+        qml6-module-qtquick-window \
+        qml6-module-qtqml \
+        qml6-module-qtqml-models \
+        qml6-module-qtqml-workerscript \
+        qt6-base-dev \
+        qt6-charts-dev \
+        qt6-declarative-dev \
+        qt6-declarative-dev-tools \
+        qt6-image-formats-plugins \
+        qt6-qpa-plugins \
+        qt6-quick3d-dev \
+        qt6-svg-dev \
+        qt6-wayland \
+        vainfo \
         zsh \
     && rm -rf /var/lib/apt/lists/*
 

@@ -19,13 +19,21 @@
   "remoteUser": "ubuntu",
   "runArgs": [
     "--network=host",
-    "--init"
+    "--init",
+    "--shm-size=1g"
   ],
   "mounts": [
-    "source=teleop-ccache,target=/ccache,type=volume"
+    "source=teleop-ccache,target=/ccache,type=volume",
+    "source=${localEnv:XDG_RUNTIME_DIR},target=${localEnv:XDG_RUNTIME_DIR},type=bind"
   ],
   "containerEnv": {
-    "CCACHE_DIR": "/ccache"
+    "CCACHE_DIR": "/ccache",
+    "DISPLAY": "${localEnv:DISPLAY}",
+    "WAYLAND_DISPLAY": "${localEnv:WAYLAND_DISPLAY}",
+    "XDG_RUNTIME_DIR": "${localEnv:XDG_RUNTIME_DIR}",
+    "DBUS_SESSION_BUS_ADDRESS": "${localEnv:DBUS_SESSION_BUS_ADDRESS}",
+    "XAUTHORITY": "${localEnv:XAUTHORITY}",
+    "QT_QPA_PLATFORM": "wayland"
   },
   "postCreateCommand": "ln -sfn build/dev/compile_commands.json compile_commands.json || true",
   "customizations": {
