@@ -131,10 +131,17 @@ inline std::string render_manifest(const Manifest& manifest) {
     return out;
 }
 
-inline core::Result<void> write_manifest(std::string_view path, const Manifest& manifest) {
+struct ManifestWriteResult {
+    bool replaced{false};
+    core::Error error{};
+
+    [[nodiscard]] bool ok() const { return error.code == core::ErrorCode::None; }
+    explicit operator bool() const { return ok(); }
+};
+
+inline ManifestWriteResult write_manifest(std::string_view path, const Manifest& manifest) {
     if (path.empty()) {
-        return tl::make_unexpected(
-            core::make_error(core::ErrorCode::InvalidArgument, "manifest path empty"));
+        return {false, core::make_error(core::ErrorCode::InvalidArgument, "manifest path empty")};
     }
     const std::filesystem::path file_path{std::string{path}};
     const auto parent = file_path.parent_path();
@@ -142,8 +149,8 @@ inline core::Result<void> write_manifest(std::string_view path, const Manifest& 
     if (!parent.empty()) {
         std::filesystem::create_directories(parent, ec);
         if (ec) {
-            return tl::make_unexpected(
-                core::make_error(core::ErrorCode::Io, "manifest mkdir failed", ec.value()));
+            return {
+                false, core::make_error(core::ErrorCode::Io, "manifest mkdir failed", ec.value())};
         }
     }
 
@@ -151,8 +158,7 @@ inline core::Result<void> write_manifest(std::string_view path, const Manifest& 
     const std::string temp_path = file_path.string() + ".tmp";
     const int fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) {
-        return tl::make_unexpected(
-            core::make_error(core::ErrorCode::Io, "manifest open failed", errno));
+        return {false, core::make_error(core::ErrorCode::Io, "manifest open failed", errno)};
     }
 
     std::size_t written = 0;
@@ -165,14 +171,12 @@ inline core::Result<void> write_manifest(std::string_view path, const Manifest& 
             const int saved = errno;
             ::close(fd);
             ::unlink(temp_path.c_str());
-            return tl::make_unexpected(
-                core::make_error(core::ErrorCode::Io, "manifest write failed", saved));
+            return {false, core::make_error(core::ErrorCode::Io, "manifest write failed", saved)};
         }
         if (result == 0) {
             ::close(fd);
             ::unlink(temp_path.c_str());
-            return tl::make_unexpected(
-                core::make_error(core::ErrorCode::Io, "manifest write returned zero"));
+            return {false, core::make_error(core::ErrorCode::Io, "manifest write returned zero")};
         }
         written += static_cast<std::size_t>(result);
     }
@@ -180,32 +184,34 @@ inline core::Result<void> write_manifest(std::string_view path, const Manifest& 
         const int saved = errno;
         ::close(fd);
         ::unlink(temp_path.c_str());
-        return tl::make_unexpected(
-            core::make_error(core::ErrorCode::Io, "manifest fsync failed", saved));
+        return {false, core::make_error(core::ErrorCode::Io, "manifest fsync failed", saved)};
     }
     ::close(fd);
 
-    if (::rename(temp_path.c_str(), file_path.c_str()) != 0) {
-        const int saved = errno;
-        ::unlink(temp_path.c_str());
-        return tl::make_unexpected(
-            core::make_error(core::ErrorCode::Io, "manifest rename failed", saved));
-    }
-
+    // 目录 fd 必须在 rename 前打开：这样 rename 之前的失败一定没有替换清单，
+    // rename 之后的失败则明确是“已替换但未确认持久化”。
     const std::string dir_path = parent.empty() ? std::string{"."} : parent.string();
     const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir_fd < 0) {
-        return tl::make_unexpected(
-            core::make_error(core::ErrorCode::Io, "manifest dir open failed", errno));
+        const int saved = errno;
+        ::unlink(temp_path.c_str());
+        return {false, core::make_error(core::ErrorCode::Io, "manifest dir open failed", saved)};
     }
+
+    if (::rename(temp_path.c_str(), file_path.c_str()) != 0) {
+        const int saved = errno;
+        ::close(dir_fd);
+        ::unlink(temp_path.c_str());
+        return {false, core::make_error(core::ErrorCode::Io, "manifest rename failed", saved)};
+    }
+
     if (::fsync(dir_fd) != 0) {
         const int saved = errno;
         ::close(dir_fd);
-        return tl::make_unexpected(
-            core::make_error(core::ErrorCode::Io, "manifest dir fsync failed", saved));
+        return {true, core::make_error(core::ErrorCode::Io, "manifest dir fsync failed", saved)};
     }
     ::close(dir_fd);
-    return {};
+    return {true, {}};
 }
 
 } // namespace teleop::record

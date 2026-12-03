@@ -2,10 +2,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v1.16 |
+| 文档版本 | v1.17 |
 | 状态 | **施工中**（B0、B1、B5a、B2、B2b、B3、**B4a、B4b** 已完成；I0 Link/组件/launch 和 600 s 基线已通过，**runtime 因外部依赖挂起**；下一阶段 B5b / M0） |
 | 日期 | 2026-12-04 |
-| 关联文档 | `teleop-client-architecture.md`（v1.12）、`custom-terminal-protocol.md`、`teleop-client-dev-environment.md`（v0.3）、`ipc-protocol.md`（v1.1）、`logging.md` |
+| 关联文档 | `teleop-client-architecture.md`（v1.13）、`custom-terminal-protocol.md`、`teleop-client-dev-environment.md`（v0.3）、`ipc-protocol.md`（v1.1）、`logging.md` |
 
 > 本文是"**怎么建**"的施工图：顺序、目录、批次、验收标准。
 > "**为什么这么设计**"在架构文档里，本文不重复。
@@ -456,6 +456,17 @@ RMCS 运行时控制负责人和下游 `CustomByteBlock` 消费组件尚未完�
 
 ---
 
+### 9.6 PR #2 第二轮 CodeRabbit 修复（2026-12-04）
+
+- 第二轮 review 在 `cc9aaa2` 上提出 6 Major、5 Minor、1 Nitpick，已全部处理。
+- 配置状态快照改为检查流状态的读取循环并捕获 I/O 异常；manifest 返回“未替换/已替换未同步”结果；reader 保留 zstd 帧结束状态。
+- Recorder 在 `Error` 下拒绝重复 STOP，超长下行计数与状态转换同锁；shutdown 不再等待 `Inactive` 5000 ms。
+- Paho 句柄销毁改后台线程，`retiring()` 门控重连和 `WaitingRetire`；MQTT 改逐主题订阅，不再读取无长度信息的 `qosList`。
+- UI 集成测试显式隔离 XDG 目录，等待 `active && session_dir` 后再注入写入故障；`test_config` 补缺失快照删除分支。
+- 架构文档补充切换期间 `PUBLISH` 返回 8、回滚恢复失败为尽力而为；`dev`/`ci` 20/20。
+
+---
+
 ## 10. 变更记录
 
 | 版本 | 日期 | 说明 |
@@ -478,3 +489,4 @@ RMCS 运行时控制负责人和下游 `CustomByteBlock` 消费组件尚未完�
 | v1.14 | 2026-12-02 | **B4a 落地**：`teleop-node`（IPC/MQTT/录制）、`record.proto` + zstd 会话文件、clientID 热切换、`sim-demo.sh` 全链路、3 个集成测试、CI 全链路；依赖改为 spdlog/zstd/toml++ 系统包；B4b（uilink）未开始 |
 | v1.15 | 2026-12-03 | **B4b 落地**：`ui_link.proto` 定稿；`UiServer`（单 UI/23 路单槽/1 Hz Health/RecordState/7 条指令/延迟 ack）；node 显式优先级；clientID UI 修改 + 持久化回滚；新增 `test_ui_server`、`integration_ui_link`；`dev`/`ci` 20/20；B4 完成 |
 | v1.16 | 2026-12-04 | **PR #2 审查修复**：修复 27 条必须项（配置类型、订阅校验、Paho 句柄退役、clientID/状态文件回滚、录制错误传播、UI socket/可靠控制队列、CMake 目标守卫等）；新增 [修复记录](coderabbit-pr2-fixes.md)；`dev`/`ci` 20/20；19 条可选项保留并标注“仅代码审查，未具体实测” |
+| v1.17 | 2026-12-04 | **PR #2 第二轮审查修复**：第二轮的 12 条（6 Major/5 Minor/1 Nitpick）全部处理；manifest 替换状态、zstd 帧结束、Recorder Error、Paho 后台退役、逐主题订阅、XDG 测试隔离等；`dev`/`ci` 20/20 |

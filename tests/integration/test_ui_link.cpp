@@ -215,7 +215,13 @@ TEST(Integration, UiLinkRecordAndClientId) {
     const auto sessions = temp.path() / "sessions";
     const auto node_log = temp.path() / "node.log";
     const auto referee_log = temp.path() / "referee.log";
+    const auto xdg_state = temp.path() / "xdg-state";
+    const auto xdg_config = temp.path() / "xdg-config";
+    const auto xdg_data = temp.path() / "xdg-data";
     std::filesystem::create_directories(home);
+    std::filesystem::create_directories(xdg_state);
+    std::filesystem::create_directories(xdg_config);
+    std::filesystem::create_directories(xdg_data);
 
     teleop::test::Child referee;
     ASSERT_TRUE(
@@ -225,9 +231,10 @@ TEST(Integration, UiLinkRecordAndClientId) {
     teleop::test::Child node;
     ASSERT_TRUE(node.start(
         "/usr/bin/env",
-        {"HOME=" + home.string(), g_node_bin, "--ui-socket", ui_socket.string(), "--broker",
-         broker.uri(), "--session-root", sessions.string(), "--record-mode", "ui", "--client-id",
-         "1", "--duration", "12"},
+        {"HOME=" + home.string(), "XDG_STATE_HOME=" + xdg_state.string(),
+         "XDG_CONFIG_HOME=" + xdg_config.string(), "XDG_DATA_HOME=" + xdg_data.string(), g_node_bin,
+         "--ui-socket", ui_socket.string(), "--broker", broker.uri(), "--session-root",
+         sessions.string(), "--record-mode", "ui", "--client-id", "1", "--duration", "12"},
         node_log));
     ASSERT_TRUE(wait_for_path(ui_socket, 5000)) << teleop::test::read_file(node_log);
 
@@ -293,7 +300,7 @@ TEST(Integration, UiLinkRecordAndClientId) {
     ASSERT_TRUE(wait_for_file_text(referee_log, "rx topic=MapClickCmd", 5000))
         << teleop::test::read_file(referee_log);
 
-    const auto client_id_file = home / ".local/state/teleop/client_id";
+    const auto client_id_file = xdg_state / "teleop/client_id";
     ASSERT_TRUE(wait_for_path(client_id_file, 5000));
     EXPECT_EQ(teleop::test::read_file(client_id_file), "7\n");
 
@@ -328,18 +335,24 @@ TEST(Integration, ClientIdPersistenceFailureKeepsOldId) {
     const auto ui_socket = temp.path() / "ui.sock";
     const auto sessions = temp.path() / "sessions";
     const auto node_log = temp.path() / "node.log";
-    std::filesystem::create_directories(home / ".local");
-    {
-        std::ofstream blocker{home / ".local/state"};
-        blocker << "not a directory\n";
-    }
+    const auto xdg_state = temp.path() / "xdg-state";
+    const auto xdg_config = temp.path() / "xdg-config";
+    const auto xdg_data = temp.path() / "xdg-data";
+    const auto state_dir = xdg_state / "teleop";
+    std::filesystem::create_directories(home);
+    std::filesystem::create_directories(state_dir);
+    std::filesystem::create_directories(xdg_config);
+    std::filesystem::create_directories(xdg_data);
+    // client_id.tmp 是目录，make save_persisted_client_id 的 open 失败。
+    std::filesystem::create_directory(state_dir / "client_id.tmp");
 
     teleop::test::Child node;
     ASSERT_TRUE(node.start(
         "/usr/bin/env",
-        {"HOME=" + home.string(), g_node_bin, "--ui-socket", ui_socket.string(), "--broker",
-         broker.uri(), "--session-root", sessions.string(), "--record-mode", "off", "--client-id",
-         "1", "--duration", "8"},
+        {"HOME=" + home.string(), "XDG_STATE_HOME=" + xdg_state.string(),
+         "XDG_CONFIG_HOME=" + xdg_config.string(), "XDG_DATA_HOME=" + xdg_data.string(), g_node_bin,
+         "--ui-socket", ui_socket.string(), "--broker", broker.uri(), "--session-root",
+         sessions.string(), "--record-mode", "off", "--client-id", "1", "--duration", "8"},
         node_log));
     ASSERT_TRUE(wait_for_path(ui_socket, 5000)) << teleop::test::read_file(node_log);
 
@@ -366,7 +379,7 @@ TEST(Integration, ClientIdPersistenceFailureKeepsOldId) {
         [](const ::teleop::ui::UiHealth& health) { return health.client_id() == "1"; }, 3000));
 
     std::error_code ec;
-    EXPECT_FALSE(std::filesystem::exists(home / ".local/state/teleop/client_id", ec));
+    EXPECT_FALSE(std::filesystem::exists(state_dir / "client_id", ec));
 
     (void)::kill(node.pid(), SIGTERM);
     int status = 0;
@@ -386,8 +399,14 @@ TEST(Integration, ClientIdStopFailureRestoresOriginalStateFile) {
     const auto ui_socket = temp.path() / "ui.sock";
     const auto sessions = temp.path() / "sessions";
     const auto node_log = temp.path() / "node.log";
-    const auto state_dir = home / ".local/state/teleop";
+    const auto xdg_state = temp.path() / "xdg-state";
+    const auto xdg_config = temp.path() / "xdg-config";
+    const auto xdg_data = temp.path() / "xdg-data";
+    const auto state_dir = xdg_state / "teleop";
+    std::filesystem::create_directories(home);
     std::filesystem::create_directories(state_dir);
+    std::filesystem::create_directories(xdg_config);
+    std::filesystem::create_directories(xdg_data);
     {
         std::ofstream state{state_dir / "client_id"};
         state << "2\n";
@@ -396,9 +415,10 @@ TEST(Integration, ClientIdStopFailureRestoresOriginalStateFile) {
     teleop::test::Child node;
     ASSERT_TRUE(node.start(
         "/usr/bin/env",
-        {"HOME=" + home.string(), g_node_bin, "--ui-socket", ui_socket.string(), "--broker",
-         broker.uri(), "--session-root", sessions.string(), "--record-mode", "ui", "--client-id",
-         "1", "--duration", "12"},
+        {"HOME=" + home.string(), "XDG_STATE_HOME=" + xdg_state.string(),
+         "XDG_CONFIG_HOME=" + xdg_config.string(), "XDG_DATA_HOME=" + xdg_data.string(), g_node_bin,
+         "--ui-socket", ui_socket.string(), "--broker", broker.uri(), "--session-root",
+         sessions.string(), "--record-mode", "ui", "--client-id", "1", "--duration", "12"},
         node_log));
     ASSERT_TRUE(wait_for_path(ui_socket, 5000)) << teleop::test::read_file(node_log);
 
@@ -417,22 +437,11 @@ TEST(Integration, ClientIdStopFailureRestoresOriginalStateFile) {
     ASSERT_TRUE(client.recv_ack(1, result));
     EXPECT_EQ(result, 0U);
     ASSERT_TRUE(client.recv_record_state(
-        [](const ::teleop::ui::UiRecordState& state) { return state.active(); }, 5000));
-
-    std::filesystem::path session;
-    const auto deadline = teleop::test::now_ns() + 3'000'000'000;
-    while (teleop::test::now_ns() < deadline && session.empty()) {
-        std::error_code ec;
-        for (const auto& entry : std::filesystem::directory_iterator(sessions, ec)) {
-            if (entry.is_directory()) {
-                session = entry.path();
-                break;
-            }
-        }
-        if (session.empty()) {
-            wait_ms(10);
-        }
-    }
+        [](const ::teleop::ui::UiRecordState& state) {
+            return state.active() && !state.session_dir().empty();
+        },
+        5000));
+    const std::filesystem::path session = client.last_record_state().session_dir();
     ASSERT_FALSE(session.empty());
     std::error_code remove_ec;
     std::filesystem::remove_all(session / "manifest.json.tmp", remove_ec);

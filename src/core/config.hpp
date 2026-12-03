@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -508,13 +509,27 @@ inline Result<TextFileSnapshot> snapshot_text_file(std::string_view path) {
     if (!input) {
         return tl::make_unexpected(make_error(ErrorCode::Io, "snapshot open failed", errno));
     }
+
+    std::string content;
+    std::array<char, 64 * 1024> buffer{};
+    try {
+        while (input) {
+            input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+            const auto count = input.gcount();
+            if (count > 0) {
+                content.append(buffer.data(), static_cast<std::size_t>(count));
+            }
+        }
+    } catch (const std::ios_base::failure&) {
+        return tl::make_unexpected(make_error(ErrorCode::Io, "snapshot read failed"));
+    }
+    if (!input.eof() || input.bad()) {
+        return tl::make_unexpected(make_error(ErrorCode::Io, "snapshot read failed"));
+    }
+
     TextFileSnapshot snapshot;
     snapshot.exists = true;
-    snapshot.content.assign(
-        std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{});
-    if (input.bad()) {
-        return tl::make_unexpected(make_error(ErrorCode::Io, "snapshot read failed", errno));
-    }
+    snapshot.content = std::move(content);
     return snapshot;
 }
 

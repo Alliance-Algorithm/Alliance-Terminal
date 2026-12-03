@@ -4,26 +4,26 @@
 |---|---|
 | 日期 | 2026-12-04 |
 | PR | [#2](https://github.com/Alliance-Algorithm/Alliance-Terminal/pull/2) |
-| 审查基线 | `3f2575f`（`feat/mqtt`） |
-| 本轮范围 | 只修复必须项；可选/暂缓项保留在本文档，便于后续排期 |
+| 审查基线 | `3f2575f`（首轮）、`cc9aaa2`（第二轮） |
+| 本轮范围 | 两轮 review 的必须项；首轮 27 项、第二轮 12 项；可选/暂缓项保留在本文档 |
 | 验证环境 | `teleop-dev:24.04`，Ubuntu 24.04，GCC 13.3，Release/Debug 预设 |
 
 > **口径说明：** “未修复”项只来自 CodeRabbit 的代码审查和本轮的静态核对，**没有做具体运行复现或故障注入**；本文档统一标注为“仅代码审查，未具体实测”。这些项不表示已确认在当前版本稳定触发。
 
 ---
 
-## 1. 必须项：已修复（27 项）
+## 1. 第一轮必须项：已修复（27 项）
 
 | ID | 问题 | 修复内容 | 验证 |
 |---|---|---|---|
 | M1 | README/Agent 宿主依赖缺 `mosquitto` | README、Agent 的 apt 安装命令加入 `mosquitto`、`mosquitto-clients` | 文档检查 |
 | M2 | 配置键存在但类型错误时静默使用默认值 | `read_string`/`read_int` 区分缺失、正确、类型错误；类型错误返回带字段名的配置错误 | 新增 `test_config` 错误类型用例 |
-| M3 | 批量订阅忽略每个 SUBACK 的 `qosList` | 检查 23 个授权 QoS；任一为 128/越界则走订阅失败重连；同时删除 `start_subscribe` 中重复 push 主题的旧 bug | `integration_mqtt_client`、`integration_ui_link` |
-| M4 | 断线后复用含旧 publish 的 Paho 句柄 | `handle_lost()` 退役旧句柄，重新建连；旧 QoS1 请求不再跨重连发出 | `integration_mqtt_client` 重连用例 |
-| M5 | 切 clientID 后旧句柄尚未销毁即可开始新录制 | 新增 `WaitingRetire` 状态，旧句柄 generation 变化前拒绝 START/PUBLISH/SET_CLIENT_ID；不再在 `apply` 后立即回 `Idle` | `integration_ui_link` 的录制中切 ID；旧句柄竞态为代码核对 |
+| M3 | 批量订阅忽略每个 SUBACK 的 `qosList` | 最终改为逐主题订阅，每项只读单订阅 `alt.qos`；任一失败走重连；同时删除 `start_subscribe` 中重复 push 主题的旧 bug（R2-11 进一步收口） | `integration_mqtt_client`、`integration_ui_link` |
+| M4 | 断线后复用含旧 publish 的 Paho 句柄 | `handle_lost()` 异步退役旧句柄，重新建连；旧 QoS1 请求不再跨重连发出（R2-6 移出主循环） | `integration_mqtt_client` 重连用例 |
+| M5 | 切 clientID 后旧句柄尚未销毁即可开始新录制 | 新增 `WaitingRetire` 状态，旧句柄 generation 变化且 `retiring()` 结束前拒绝 START/PUBLISH/SET_CLIENT_ID；不再在 `apply` 后立即回 `Idle` | `integration_ui_link` 的录制中切 ID；旧句柄竞态为代码核对 |
 | M6 | 回滚恢复运行时 ID，不是状态文件原值 | 覆盖前保存原始文件内容/是否存在；失败时恢复原内容，原文件不存在则删除 | 新增 `test_config` 快照/恢复用例、`integration_ui_link` 停录失败回滚原文件用例 |
 | M7 | SIGTERM 时 pending clientID 切换未完成/回滚 | 退出时若仍处于 `StoppingRecord`，回滚状态文件并放弃未 ack 的切换；已 ack 的切换保持新 ID | 代码核对；无 shutdown 专项集成测试 |
-| M8 | reader 输入耗尽后未取完 zstd 输出 | 输入耗尽且输出缓冲区已满时继续 drain，直到无输出或帧结束 | 新增 `test_record` 跨 64 KiB 输出边界用例；现有截断测试 |
+| M8 | reader 输入耗尽后未取完 zstd 输出 | 用帧结束状态驱动 drain；仅在帧未结束且输出满时继续，输入耗尽且无进展时回外层读 | 新增 `test_record` 跨 64 KiB 输出边界用例；现有截断测试（R2-3 进一步收口） |
 | M9 | Recorder `start()` 的 Starting 状态发布晚于 worker 可见 | 在 `queue_mutex_` 内同时发布 pending 和 `Starting`，再唤醒 worker | `test_record` |
 | M10 | 周期 flush 失败被忽略 | flush 失败调用 `fail_session()`，不再继续写正常 manifest | 代码核对；无 flush 故障注入 |
 | M11 | stop marker 失败后仍标记 finalized | `write_marker_to_both` 返回失败，`stop_session()` 立即退出；错误 manifest 由 `fail_session()` 写 | 代码核对；无 marker 故障注入 |
@@ -36,7 +36,7 @@
 | M18 | `BUILD_TESTING=ON` + `TELEOP_BUILD_TOOLS=OFF` 配置失败 | 只注册依赖目标存在的集成测试；缺 simulator 时跳过并打印 STATUS | 单独配置 `tools=OFF + BUILD_TESTING=ON` 通过 |
 | M19 | 测试子进程清理无等待上限 | SIGTERM 后有限宽限，超时 SIGKILL；Child/Broker 共用 | `ctest` 集成测试 |
 | M20 | teleop_sim 无条件 unlink 非 socket 路径 | `lstat` 后仅删除 socket；活跃 socket 先探测并拒绝；普通文件/未知类型拒绝 | 手工验证普通文件与活跃 socket 均返回 2 |
-| m1 | manifest 父目录 fsync 失败被忽略 | `write_manifest()` 传播目录 open/fsync 错误 | `test_record` 正常路径；故障路径无注入 |
+| m1 | manifest 父目录 fsync 失败被忽略 | `write_manifest()` 传播目录 open/fsync 错误，并返回 replaced 标记 | `test_record` 正常路径；故障路径无注入（R2-2 进一步收口） |
 | m2 | `fail_session()` 先写 manifest 后结算队列 | 先置 Error、关闭 writer、清队列并累计丢弃，再写错误 manifest | 代码核对；无故障注入 |
 | m7 | 文档 result=8 与“ACK 后重建失败”矛盾 | 架构文档改为：ACK 前持久化/准备失败=8；ACK 后重连失败走 health/日志 | 文档检查 |
 | m8 | 停录窗口内已接受记录可能丢失 | `stop()` 在 `queue_mutex_` 内发布 `Stopping`，关闭入队窗口 | `test_record`；窗口竞态为代码核对 |
@@ -50,7 +50,28 @@
 
 ---
 
-## 2. 未修复项（19 项）
+## 2. 第二轮 review：已修复（12 项）
+
+CodeRabbit 于 `cc9aaa2` 上完成第二轮增量 review，提出 6 Major、5 Minor、1 Nitpick。本轮全部处理。
+
+| ID | 严重度 | 位置 | 修复 | 验证 |
+|---|---|---|---|---|
+| R2-1 | Major | `src/core/config.hpp` | 状态快照改用检查流状态的读取循环，并捕获 `ios_base::failure`，I/O 失败返回 `Io` | `test_config` 快照用例 |
+| R2-2 | Major | `src/record/manifest.hpp` | `write_manifest` 返回 `replaced` 标记；目录 fd 在 rename 前打开，区分未替换与已替换未同步 | `test_record` manifest 用例 |
+| R2-3 | Major | `src/record/reader.hpp` | 保留 `ZSTD_decompressStream` 的帧结束状态；仅在帧未结束且输出满时继续排空，空输入无进展回外层读输入 | `test_record` 截断/输出边界用例 |
+| R2-4 | Major | `tests/integration/test_ui_link.cpp` | 节点子进程显式隔离 `XDG_STATE_HOME`/`XDG_CONFIG_HOME`/`XDG_DATA_HOME`，断言实际状态目录 | `integration_ui_link` |
+| R2-5 | Major | `src/record/recorder.hpp` | `stop()` 在 `Error` 状态下保持错误；`shutdown_recording()` 不再等待 `Inactive` | `test_record` 重复 STOP 用例 |
+| R2-6 | Major | `src/mqtt/mqtt_client.hpp` | Paho 销毁移到后台线程；`retiring()` 门控重连，旧句柄销毁前保持 `WaitingRetire` | `integration_mqtt_client`、`integration_ui_link` |
+| R2-7 | Minor | `docs/teleop-client-architecture.md` | 结果码 8 补充切换期间拒绝 `PUBLISH` 的语义 | 文档核对 |
+| R2-8 | Minor | `docs/teleop-client-architecture.md` | 补充回滚恢复失败是尽力而为、日志关键字和重启前检查路径 | 文档核对 |
+| R2-9 | Minor | `src/record/recorder.hpp` | 超长下行丢弃的状态检查与计数移入同一 `queue_mutex_` 临界区 | `test_record`；竞态为代码核对 |
+| R2-10 | Minor | `tests/integration/test_ui_link.cpp` | 等待 `active && !session_dir.empty()` 后再注入 manifest 故障 | `integration_ui_link` |
+| R2-11 | Minor | `src/mqtt/mqtt_client.hpp` | 改为逐主题订阅，只读单订阅的 `alt.qos`，不再按请求数量读无长度 `qosList` | `integration_mqtt_client` |
+| R2-12 | Nitpick | `tests/unit/test_config.cpp` | 先创建新状态文件，再用缺失快照 restore 并断言删除 | `test_config` |
+
+---
+
+## 3. 未修复项（19 项）
 
 > 以下全部是 **仅代码审查，未具体实测**。保留原因包括：属于性能/可观测性优化、协议契约还需产品确认、或当前不影响 B4 合并。后续处理时应先补复现或故障注入，再决定是否修改。
 
@@ -78,7 +99,7 @@
 
 ---
 
-## 3. 验证记录
+## 4. 验证记录
 
 在 `teleop-dev:24.04` 中执行：
 
@@ -91,10 +112,10 @@ ctest --preset dev --output-on-failure
 
 新增/加强的测试：
 
-- `test_config`：错误类型、显式缺失配置、状态文件快照/恢复；
-- `test_record`：连续两个录制会话的 manifest 会话计数、跨 64 KiB 输出边界、最终/周期 manifest 故障；
+- `test_config`：错误类型、显式缺失配置、状态文件快照/恢复、缺失快照删除分支；
+- `test_record`：连续两个录制会话的 manifest 会话计数、跨 64 KiB 输出边界、最终/周期 manifest 故障、重复 STOP 保持 Error；
 - `test_ui_server`：拒绝普通文件路径、拒绝抢占活跃 UI socket；
-- `integration_mqtt_client` / `integration_ui_link`：订阅、重连、clientID 切换回归；新增停录失败时恢复原始状态文件的用例。
+- `integration_mqtt_client` / `integration_ui_link`：逐主题订阅、重连、clientID 切换、XDG 隔离、停录失败恢复原始状态文件。
 
 另验证：
 
@@ -109,8 +130,9 @@ cmake -S . -B build/notools -G Ninja \
 
 ### 未覆盖的验证
 
-- M5 旧 Paho 句柄仍在派发消息的竞态、M7 shutdown 时 pending 切换：代码路径已改，但没有构造对应的端到端故障场景；
-- M10/M11/M15/m1/m2 的 I/O 失败路径：没有做写盘/fsync/marker 专项故障注入；M13/M14 已用 manifest 临时路径故障覆盖；
+- 首轮 M5 旧 Paho 句柄竞态、M7 shutdown 时 pending 切换：代码路径已改，但没有构造对应的端到端故障场景；
+- 首轮 M10/M11/M15/m1/m2 的 I/O 失败路径：没有做写盘/fsync/marker 专项故障注入；M13/M14 已用 manifest 临时路径故障覆盖；
+- 第二轮 R2-2 的“rename 后目录 fsync 失败”和 R2-6 的主循环阻塞：代码已隔离错误/线程，但没有做目录 fsync 故障注入或主循环延迟测量；
 - m20 非正常退出路径：没有注入 epoll 故障；M20 的普通文件/活跃 socket 路径已手工验证；
 - 可选 19 项均未实测，原因见上表。
 

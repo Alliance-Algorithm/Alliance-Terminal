@@ -174,6 +174,10 @@ TEST(Record, FinalManifestFailureReportsError) {
     recorder.stop();
     ASSERT_TRUE(recorder.wait_for(record::RecorderState::Error, 3000));
     EXPECT_EQ(recorder.snapshot().error_code, record::RecorderErrorCode::Write);
+
+    recorder.stop();
+    ASSERT_TRUE(recorder.wait_for(record::RecorderState::Error, 3000));
+    EXPECT_EQ(recorder.snapshot().error_code, record::RecorderErrorCode::Write);
 }
 
 TEST(Record, PeriodicManifestFailureStopsSession) {
@@ -234,7 +238,9 @@ TEST(Record, ManifestContainsSchemaAndCounters) {
 
     TempDir temp;
     const auto path = (temp.path() / "manifest.json").string();
-    ASSERT_TRUE(record::write_manifest(path, manifest).has_value());
+    const auto write_result = record::write_manifest(path, manifest);
+    ASSERT_TRUE(write_result);
+    EXPECT_TRUE(write_result.replaced);
 
     std::ifstream input{path};
     ASSERT_TRUE(input.good());

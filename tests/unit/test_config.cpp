@@ -203,6 +203,10 @@ TEST(Config, SnapshotAndRestoreTextFile) {
     auto missing = core::snapshot_text_file(path);
     ASSERT_TRUE(missing.has_value());
     EXPECT_FALSE(missing->exists);
+    {
+        std::ofstream out{path};
+        out << "7\n";
+    }
     ASSERT_TRUE(core::restore_text_file(path, *missing).has_value());
     EXPECT_FALSE(std::filesystem::exists(path));
 

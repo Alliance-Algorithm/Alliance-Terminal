@@ -57,6 +57,7 @@ inline core::Result<ReadResult> read_records(std::string_view path) {
     std::array<char, 64 * 1024> out_buffer{};
     bool zstd_truncated = false;
     bool zstd_error = false;
+    bool frame_complete = false;
 
     for (;;) {
         input.read(in_buffer.data(), static_cast<std::streamsize>(in_buffer.size()));
@@ -67,7 +68,6 @@ inline core::Result<ReadResult> read_records(std::string_view path) {
         ZSTD_inBuffer in{in_buffer.data(), static_cast<std::size_t>(read), 0};
         for (;;) {
             ZSTD_outBuffer out{out_buffer.data(), out_buffer.size(), 0};
-            const auto input_before = in.pos;
             const auto remaining = ZSTD_decompressStream(stream, &out, &in);
             if (ZSTD_isError(remaining) != 0) {
                 // 崩溃写盘会留下截断的 zstd 尾；保留已解出的完整记录，标记 truncated。
@@ -82,25 +82,29 @@ inline core::Result<ReadResult> read_records(std::string_view path) {
                     core::make_error(core::ErrorCode::TooLarge, "record too large"));
             }
 
+            // remaining == 0 表示当前帧已在本次调用中完整结束。若输入已耗尽，
+            // 不应再拿空输入去探测下一帧，否则会丢掉“帧已结束”的状态。
+            frame_complete = remaining == 0;
             if (in.pos < in.size) {
                 continue;
             }
-            // 输入耗尽且输出缓冲区已满时，zstd 仍可能持有已解码数据；
-            // 用已耗尽的 in 继续取，直到输出未填满或帧结束。
+            if (frame_complete) {
+                break;
+            }
+
+            // 帧未结束且输出已满：继续取同一输入缓冲区中的已解码数据。
+            // 输出未满但仍需输入时，回到外层读下一批，不能据此判截断。
             if (out.pos == out.size) {
                 continue;
             }
-            if (out.pos == 0 && in.pos == input_before && remaining != 0) {
-                zstd_error = true;
-                zstd_truncated = true;
-                break;
-            }
-            zstd_truncated = remaining != 0;
             break;
         }
         if (zstd_error) {
             break;
         }
+    }
+    if (!zstd_error) {
+        zstd_truncated = !frame_complete;
     }
     if (input.bad() && !zstd_error) {
         ZSTD_freeDStream(stream);

@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -117,6 +118,9 @@ public:
         return generation_.load(std::memory_order_acquire);
     }
 
+    // 旧 Paho 句柄是否仍在后台销毁。销毁完成前不得建新连接。
+    [[nodiscard]] bool retiring() const noexcept { return retire_in_progress_; }
+
     [[nodiscard]] Stats stats() const;
 
     [[nodiscard]] std::int64_t next_wakeup_ns() const;
@@ -140,9 +144,11 @@ private:
     [[nodiscard]] static bool context_is_current(void* context, MqttClient*& self);
 
     bool create_handle();
-    void destroy_handle();
+    void begin_retire_handle();
+    void finish_retire();
     void start_connect(std::int64_t now_ns);
     bool start_subscribe();
+    bool subscribe_next();
     void begin_disconnect();
     void recreate_now(std::int64_t now_ns);
     void handle_lost(std::int64_t now_ns);
@@ -167,6 +173,7 @@ private:
     bool pending_recreate_{false};
     bool retry_after_disconnect_{false};
     bool need_subscribe_{false};
+    std::size_t subscribe_index_{0};
 
     MQTTAsync_connectOptions connect_options_{};
     MQTTAsync_disconnectOptions disconnect_options_{};
@@ -181,6 +188,11 @@ private:
     std::atomic<bool> subscribe_ok_{false};
     std::atomic<bool> subscribe_fail_{false};
     std::atomic<std::uint64_t> generation_{0};
+
+    std::jthread retire_thread_;
+    std::atomic<bool> retire_done_{true};
+    bool retire_in_progress_{false};
+    bool recreate_after_retire_{false};
 
     std::atomic<std::uint64_t> connects_{0};
     std::atomic<std::uint64_t> reconnects_{0};
@@ -238,6 +250,10 @@ inline MqttClient::MqttClient(
 
 inline MqttClient::~MqttClient() {
     shutting_down_.store(true, std::memory_order_release);
+    if (retire_thread_.joinable()) {
+        retire_thread_.join();
+    }
+    retire_in_progress_ = false;
     if (handle_ != nullptr) {
         MQTTAsync_disconnectOptions options = MQTTAsync_disconnectOptions_initializer;
         (void)MQTTAsync_disconnect(handle_, &options);
@@ -252,6 +268,18 @@ inline void MqttClient::poll(std::int64_t now_ns) {
     }
     if (lost_.exchange(false, std::memory_order_acq_rel)) {
         handle_lost(now_ns);
+    }
+
+    if (retire_in_progress_) {
+        if (!retire_done_.load(std::memory_order_acquire)) {
+            return;
+        }
+        finish_retire();
+        if (recreate_after_retire_) {
+            recreate_after_retire_ = false;
+            recreate_now(now_ns);
+            return;
+        }
     }
 
     switch (state_) {
@@ -295,7 +323,15 @@ inline void MqttClient::poll(std::int64_t now_ns) {
             retry_after_disconnect_ = true;
             begin_disconnect();
         } else if (subscribe_ok_.exchange(false, std::memory_order_acq_rel)) {
-            subscribed_.store(true, std::memory_order_release);
+            ++subscribe_index_;
+            if (subscribe_index_ < subscriptions_.size()) {
+                if (!subscribe_next()) {
+                    retry_after_disconnect_ = true;
+                    begin_disconnect();
+                }
+            } else {
+                subscribed_.store(true, std::memory_order_release);
+            }
         } else if (need_subscribe_) {
             need_subscribe_ = false;
             if (!start_subscribe()) {
@@ -308,21 +344,14 @@ inline void MqttClient::poll(std::int64_t now_ns) {
         if (disconnect_done_.exchange(false, std::memory_order_acq_rel)) {
             if (pending_recreate_) {
                 pending_recreate_ = false;
-                destroy_handle();
-                if (create_handle()) {
-                    state_ = State::Idle;
-                    start_connect(now_ns);
-                } else {
-                    state_ = State::WaitRetry;
-                    schedule_retry(now_ns);
-                }
+                recreate_now(now_ns);
             } else if (retry_after_disconnect_) {
                 retry_after_disconnect_ = false;
-                destroy_handle();
+                begin_retire_handle();
                 state_ = State::WaitRetry;
                 schedule_retry(now_ns);
             } else {
-                destroy_handle();
+                begin_retire_handle();
                 state_ = State::Idle;
             }
         }
@@ -508,24 +537,10 @@ inline void MqttClient::on_subscribe_success(void* context, MQTTAsync_successDat
         return;
     }
 
-    bool all_granted = response != nullptr;
-    if (all_granted && !self->subscriptions_.empty()) {
-        if (self->subscriptions_.size() == 1) {
-            all_granted = response->alt.qos >= 0 && response->alt.qos <= 2;
-        } else if (response->alt.qosList == nullptr) {
-            all_granted = false;
-        } else {
-            for (std::size_t i = 0; i < self->subscriptions_.size(); ++i) {
-                const int granted = response->alt.qosList[i];
-                if (granted < 0 || granted > 2) {
-                    all_granted = false;
-                    break;
-                }
-            }
-        }
-    }
-
-    if (all_granted) {
+    // 逐项订阅后，Paho 的 alt.qos 是本次唯一订阅的授权 QoS；不再读取没有数量信息的
+    // qosList，避免 broker 返回码数量异常时越界。
+    const int granted = response != nullptr ? response->alt.qos : -1;
+    if (granted >= 0 && granted <= 2) {
         self->subscribe_ok_.store(true, std::memory_order_release);
     } else {
         self->last_error_.store(0x80, std::memory_order_relaxed);
@@ -584,12 +599,18 @@ inline bool MqttClient::create_handle() {
     return true;
 }
 
-inline void MqttClient::destroy_handle() {
-    generation_.fetch_add(1, std::memory_order_acq_rel);
-    if (handle_ != nullptr) {
-        MQTTAsync_destroy(&handle_);
-        handle_ = nullptr;
+inline void MqttClient::begin_retire_handle() {
+    if (handle_ == nullptr) {
+        return;
     }
+    if (retire_thread_.joinable()) {
+        retire_thread_.join();
+    }
+
+    // 先递增 generation，让旧句柄的所有回调立刻失效；真正的 destroy 在后台线程执行。
+    MQTTAsync old_handle = handle_;
+    handle_ = nullptr;
+    generation_.fetch_add(1, std::memory_order_acq_rel);
     active_context_ = nullptr;
     connected_.store(false, std::memory_order_release);
     subscribed_.store(false, std::memory_order_release);
@@ -600,6 +621,24 @@ inline void MqttClient::destroy_handle() {
     subscribe_fail_.store(false, std::memory_order_release);
     lost_.store(false, std::memory_order_release);
     need_subscribe_ = false;
+
+    recreate_after_retire_ = false;
+    retire_done_.store(false, std::memory_order_release);
+    retire_in_progress_ = true;
+    retire_thread_ = std::jthread([this, old_handle]() mutable {
+        MQTTAsync_destroy(&old_handle);
+        retire_done_.store(true, std::memory_order_release);
+    });
+}
+
+inline void MqttClient::finish_retire() {
+    if (!retire_in_progress_ || !retire_done_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (retire_thread_.joinable()) {
+        retire_thread_.join();
+    }
+    retire_in_progress_ = false;
 }
 
 inline void MqttClient::start_connect(std::int64_t now_ns) {
@@ -637,29 +676,31 @@ inline void MqttClient::start_connect(std::int64_t now_ns) {
 }
 
 inline bool MqttClient::start_subscribe() {
+    subscribe_index_ = 0;
+    subscribe_ok_.store(false, std::memory_order_release);
+    if (subscriptions_.empty()) {
+        subscribed_.store(true, std::memory_order_release);
+        return true;
+    }
+    return subscribe_next();
+}
+
+inline bool MqttClient::subscribe_next() {
     if (handle_ == nullptr) {
         return false;
     }
-
-    std::vector<char*> topics;
-    std::vector<int> qos;
-    topics.reserve(subscriptions_.size());
-    qos.reserve(subscriptions_.size());
-    for (const auto& subscription : subscriptions_) {
-        topics.push_back(topic_names_[subscription.topic_id].data());
-        qos.push_back(static_cast<int>(subscription.qos));
-    }
-    if (topics.empty()) {
-        subscribe_ok_.store(true, std::memory_order_release);
+    if (subscribe_index_ >= subscriptions_.size()) {
+        subscribed_.store(true, std::memory_order_release);
         return true;
     }
 
+    const auto& subscription = subscriptions_[subscribe_index_];
     MQTTAsync_responseOptions response = MQTTAsync_responseOptions_initializer;
     response.onSuccess = &MqttClient::on_subscribe_success;
     response.onFailure = &MqttClient::on_subscribe_failure;
     response.context = active_context_;
-    const int result = MQTTAsync_subscribeMany(
-        handle_, static_cast<int>(topics.size()), topics.data(), qos.data(), &response);
+    const int result = MQTTAsync_subscribe(
+        handle_, topic_names_[subscription.topic_id].c_str(), subscription.qos, &response);
     if (result != MQTTASYNC_SUCCESS) {
         last_error_.store(result, std::memory_order_relaxed);
         return false;
@@ -695,7 +736,18 @@ inline void MqttClient::begin_disconnect() {
 inline void MqttClient::recreate_now(std::int64_t now_ns) {
     pending_recreate_ = false;
     retry_after_disconnect_ = false;
-    destroy_handle();
+    if (retire_in_progress_) {
+        recreate_after_retire_ = true;
+        state_ = State::WaitRetry;
+        return;
+    }
+    if (handle_ != nullptr) {
+        begin_retire_handle();
+        recreate_after_retire_ = true;
+        state_ = State::WaitRetry;
+        next_retry_ns_ = now_ns;
+        return;
+    }
     if (!create_handle()) {
         state_ = State::WaitRetry;
         schedule_retry(now_ns);
@@ -713,8 +765,9 @@ inline void MqttClient::handle_lost(std::int64_t now_ns) {
     subscribed_.store(false, std::memory_order_release);
     need_subscribe_ = false;
     // Clean-session reconnect 不会清掉 Paho 尚未提交的 publish 请求；退役旧句柄，
-    // 避免旧 UI 指令在重连后发出。正常连接上的发布不受影响。
-    destroy_handle();
+    // 避免旧 UI 指令在重连后发出。destroy 放后台线程，不阻塞主循环。
+    recreate_after_retire_ = false;
+    begin_retire_handle();
     state_ = State::WaitRetry;
     schedule_retry(now_ns);
 }

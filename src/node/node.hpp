@@ -316,6 +316,9 @@ inline void Node::start_recording() {
 }
 
 inline void Node::shutdown_recording() {
+    if (recorder_.snapshot().state == record::RecorderState::Error) {
+        return;
+    }
     recorder_.stop();
     if (!recorder_.wait_for(record::RecorderState::Inactive, 5000)
         && !recorder_.wait_for(record::RecorderState::Error, 100)) {
@@ -632,7 +635,7 @@ inline void Node::handle_client_id_switch(std::int64_t now_ns) {
     }
 
     if (client_id_switch_ == ClientIdSwitch::WaitingRetire) {
-        if (mqtt_.generation() != retire_generation_) {
+        if (!mqtt_.retiring() && mqtt_.generation() != retire_generation_) {
             client_id_switch_ = ClientIdSwitch::Idle;
             log_info(kLogMqtt, "old mqtt handle retired generation={}", retire_generation_);
         }

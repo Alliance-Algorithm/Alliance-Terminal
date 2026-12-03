@@ -229,7 +229,11 @@ inline bool Recorder::start(RecorderStartConfig config) {
 inline void Recorder::stop() {
     {
         std::lock_guard lock{queue_mutex_};
-        if (state_.load(std::memory_order_acquire) == RecorderState::Inactive && !pending_start_) {
+        const auto state = state_.load(std::memory_order_acquire);
+        if (state == RecorderState::Error) {
+            return;
+        }
+        if (state == RecorderState::Inactive && !pending_start_) {
             return;
         }
         pending_start_ = false;
@@ -250,10 +254,12 @@ inline bool Recorder::wait_for(RecorderState state, int timeout_ms) const {
 inline void Recorder::enqueue(
     Direction direction, std::uint32_t topic_id, std::int64_t t_mono_ns,
     std::span<const std::byte> payload) {
-    if (state_.load(std::memory_order_acquire) != RecorderState::Active) {
-        return;
-    }
     if (payload.size() > kRecorderMaxPayloadBytes) {
+        // 超长丢弃也必须与 stop/start 的会话切换互斥，否则计数可能落到错误的会话。
+        std::lock_guard lock{queue_mutex_};
+        if (state_.load(std::memory_order_acquire) != RecorderState::Active) {
+            return;
+        }
         if (direction == DIRECTION_UP) {
             ++up_dropped_;
             ++session_up_dropped_;
@@ -544,11 +550,14 @@ inline bool Recorder::start_session(RecorderStartConfig config) {
     manifest_.state = "recording";
     last_manifest_ns_ = core::now_ns();
 
-    if (!write_manifest(manifest_path_, manifest_)) {
+    auto manifest_result = write_manifest(manifest_path_, manifest_);
+    if (!manifest_result) {
         up_writer_.reset();
         down_writer_.reset();
         set_error_code(RecorderErrorCode::Write);
-        set_state(RecorderState::Error, "cannot write manifest");
+        set_state(
+            RecorderState::Error,
+            manifest_result.replaced ? "manifest sync failed" : "cannot write manifest");
         return false;
     }
     ++manifest_updates_;
@@ -597,7 +606,8 @@ inline void Recorder::stop_session() {
     manifest_.record_dropped = session_record_dropped_.load(std::memory_order_relaxed);
     manifest_.state = has_error ? "error" : "finalized";
 
-    const bool manifest_ok = write_manifest(manifest_path_, manifest_).has_value();
+    const auto manifest_result = write_manifest(manifest_path_, manifest_);
+    const bool manifest_ok = manifest_result.ok();
     if (manifest_ok) {
         ++manifest_updates_;
     } else {
@@ -628,7 +638,7 @@ inline bool Recorder::update_manifest() {
     manifest_.record_dropped = session_record_dropped_.load(std::memory_order_relaxed);
     auto result = write_manifest(manifest_path_, manifest_);
     if (!result) {
-        fail_session(result.error());
+        fail_session(result.error);
         return false;
     }
     ++manifest_updates_;
