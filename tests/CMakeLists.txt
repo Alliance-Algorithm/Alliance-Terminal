@@ -29,6 +29,9 @@ target_link_libraries(test_upstream_queue PRIVATE teleop_mqtt)
 teleop_add_unit_test(test_record unit/test_record.cpp)
 target_link_libraries(test_record PRIVATE teleop_record)
 
+teleop_add_unit_test(test_ui_server unit/test_ui_server.cpp)
+target_link_libraries(test_ui_server PRIVATE teleop_uilink teleop_ipc teleop_proto rm_proto)
+
 # 公共头文件用生产告警策略（ci 下含 -Werror）单独编一遍
 add_executable(test_ipc_headers unit/test_ipc_headers.cpp)
 target_link_libraries(test_ipc_headers PRIVATE teleop_ipc_client teleop_core teleop_ipc teleop_options)
@@ -57,6 +60,15 @@ add_test(
             $<TARGET_FILE:referee_sim>)
 add_dependencies(test_end_to_end teleop_node teleop_sim referee_sim)
 set_tests_properties(integration_end_to_end PROPERTIES TIMEOUT 40 LABELS integration)
+
+add_executable(test_ui_link integration/test_ui_link.cpp)
+target_link_libraries(test_ui_link PRIVATE teleop_uilink teleop_ipc teleop_proto GTest::gtest)
+target_compile_options(test_ui_link PRIVATE -Wall -Wextra)
+add_test(
+    NAME integration_ui_link
+    COMMAND test_ui_link $<TARGET_FILE:teleop_node> $<TARGET_FILE:referee_sim>)
+add_dependencies(test_ui_link teleop_node referee_sim)
+set_tests_properties(integration_ui_link PROPERTIES TIMEOUT 40 LABELS integration)
 
 add_executable(test_no_rmcs integration/test_no_rmcs.cpp)
 target_link_libraries(test_no_rmcs PRIVATE teleop_record GTest::gtest)

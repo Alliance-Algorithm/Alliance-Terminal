@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v1.10 |
+| 文档版本 | v1.11 |
 | 状态 | **架构封板**（第 19 节仅剩外部对接信息，不阻塞实现） |
-| 日期 | 2026-12-02 |
+| 日期 | 2026-12-03 |
 | 目标平台 | Linux x86_64 桌面（笔记本 / NUC），X11 与 Wayland |
 | 项目性质 | 非商业，开源交流 |
 | 变更方式 | 标注 **【定稿】** 的条目为已决策；变更需新增 ADR（`docs/adr/NNNN-*.md`） |
@@ -752,7 +752,7 @@ CONNECTING ──connect──▶ HANDSHAKE ──HELLO/HELLO_ACK──▶ ACTIV
 
 ### 7.3 协议（`proto/ui_link.proto`，B4b 定稿）
 
-> 下面是 B4b 要落地的最终契约；当前 `proto/ui_link.proto` 还没有这些新增字段，实施时同步。
+> 下面是 B4b 已落地的契约；`proto/ui_link.proto` 与本段同步。
 
 ```protobuf
 message UiHello {
@@ -797,9 +797,15 @@ message UiHealth {
   string client_id        = 9;
   uint32 mqtt_reconnects  = 10;
   uint64 ipc_rx_gaps      = 11;
+  uint32 ipc_reconnects   = 12;
+  uint32 record_queue_depth = 13;
+  uint64 record_dropped   = 14;
+  uint64 ui_tx_dropped    = 15;
 }
 
 message UiRecordState {
+  // starting/stopping 期间也保持 true，finalize 完成才变 false；
+  // UI 看到 false 后重发 START 一定不会撞上 still-stopping。
   bool   active      = 1;
   string session_dir = 2;   // 停止后保留最后一次目录
   uint32 error       = 3;   // 0=none 1=open 2=write 3=disk_full 4=permission
@@ -900,14 +906,14 @@ message UiSetClientId {
 - 校验：node 接受 1–20 字节 `[A-Za-z0-9_-]`，非法返回 `7`；UI 侧建议只允许数字机器人 ID；
 - 修改流程（**立即生效，不重启 node**）：
   1. 校验新 ID；同值直接 ack `0`，不重连；
-  2. 若正在录制：**自动停止并 finalize 当前会话**；停录失败返回 `6`，不切换；
-  3. 写状态文件；写失败返回 `8`，不切换；
-  4. 记录 `client_id_changed` marker（payload=新 ID）；
-  5. 断开旧 MQTT、重建 Paho 句柄（clientID 创建时固定）、重连并重新订阅；
-  6. ack `0`（已受理），随后 `UI_HEALTH.client_id=新值, mqtt_connected=false`，连上后变 `true`；
+  2. 先原子写状态文件；写失败返回 `8`，**录制继续**，不切换；
+  3. 若正在录制：记录 `client_id_changed` marker（payload=新 ID），**自动停止并 finalize 当前会话**；停录失败返回 `6`，回滚状态文件，不切换；
+  4. 断开旧 MQTT、重建 Paho 句柄（clientID 创建时固定）、重连并重新订阅；
+  5. ack `0`（已受理）；切到新 ID 时立即补发 `UI_HEALTH.client_id=新值, mqtt_connected=false`，连上后变 `true`；
 - 录制中改 ID 不会把两个机器人身份写进同一会话；切换后不自动重开录制，由 UI 再发 START_RECORD；
 - MQTT 当前断开时：直接更新，下次连接使用新 ID；
-- 持久化失败不改变当前 ID；重建失败时 ack 已发出，靠 `UI_HEALTH.mqtt_connected=false` 和日志暴露，节点继续退避重试。
+- 录制中修改时 ack 延迟到 finalize/持久化完成（主循环状态机，不阻塞 IPC/MQTT）；切换期间拒绝 START 和 PUBLISH；
+- 重建失败时 ack 已发出，靠 `UI_HEALTH.mqtt_connected=false` 和日志暴露，节点继续退避重试。
 
 > 这条是 `Agent.md` §6 #5「配置启动读一次」的明确例外：只允许 UI 修改并持久化 clientID，不重写 `node.toml`。
 
@@ -1579,3 +1585,4 @@ DCO（不用 CLA）；SPDX 头 + `REUSE.toml`；README 双语；`ipc-protocol.md
 | **v1.8** | **2026-11-21** | **日志规范**：正式日志统一 `[时间][类别][模块]详情`（如 `[0001][INFO][UDS] ...`）；只记状态/重试/周期摘要/错误，不逐帧；新增 [`logging.md`](logging.md)；`ipc-probe --stats` 保留为诊断输出 |
 | v1.9 | 2026-11-29 | `referee_sim` 上行口径 9→8（v1 不实现 `KeyboardMouseControl`）；假图传从 B3 推迟到 M0/B5b |
 | v1.10 | 2026-12-02 | **B4a 回填**：线程表改为 main/epoll + Paho 内部 + recorder 三线程；会话目录去掉 `session_` 前缀（与施工计划一致）；录制文件头移入 zstd 流，文件本身是合法 zstd；记录 Paho 1.3.13 无 `TCP_NODELAY` 的偏差与逃生口 |
+| v1.11 | 2026-12-03 | **B4b 回填**：`ui_link.proto` 定稿；`UiHealth` 增加 `ipc_reconnects/record_queue_depth/record_dropped/ui_tx_dropped`；`UiRecordState.active` 在 starting/stopping 期间保持 true；`SET_CLIENT_ID` 改为先持久化、再停录（失败回滚），延迟 ack |

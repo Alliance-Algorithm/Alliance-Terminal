@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -41,6 +42,15 @@ enum class RecorderState : std::uint8_t {
     Error,
 };
 
+// 供 UI_RECORD_STATE.error 使用；数值是展示链路契约的一部分。
+enum class RecorderErrorCode : std::uint8_t {
+    None = 0,
+    Open = 1,
+    Write = 2,
+    DiskFull = 3,
+    Permission = 4,
+};
+
 struct RecorderStartConfig {
     std::string session_root;
     std::string node_version;
@@ -71,6 +81,7 @@ struct RecorderSnapshot {
     RecorderState state{RecorderState::Inactive};
     std::string session_dir;
     std::string last_error;
+    RecorderErrorCode error_code{RecorderErrorCode::None};
 };
 
 // 录制器：有界队列 + 独立写线程。
@@ -125,7 +136,10 @@ private:
     void update_manifest();
     void fail_session(const core::Error& error);
     void set_state(RecorderState state, std::string error = {});
+    void set_error_code(RecorderErrorCode code) noexcept;
     void set_info(std::string session_dir, std::string error);
+    [[nodiscard]] static RecorderErrorCode
+        error_code_from_errno(int sys_errno, RecorderErrorCode fallback) noexcept;
     [[nodiscard]] std::string create_session_dir(const RecorderStartConfig& config);
     [[nodiscard]] static std::string format_started_at(std::int64_t realtime_ns);
     [[nodiscard]] static std::string_view marker_name(Marker marker);
@@ -169,6 +183,7 @@ private:
     std::atomic<std::uint64_t> manifest_updates_{0};
     std::atomic<std::uint64_t> write_errors_{0};
     std::atomic<std::size_t> queue_depth_{0};
+    std::atomic<RecorderErrorCode> error_code_{RecorderErrorCode::None};
 };
 
 inline Recorder::Recorder() {
@@ -200,6 +215,7 @@ inline bool Recorder::start(RecorderStartConfig config) {
             queue_capacity_ = 1;
         }
     }
+    set_error_code(RecorderErrorCode::None);
     set_state(RecorderState::Starting);
     queue_cv_.notify_all();
     return true;
@@ -300,6 +316,7 @@ inline void
 inline RecorderSnapshot Recorder::snapshot() const {
     RecorderSnapshot out{};
     out.state = state_.load(std::memory_order_acquire);
+    out.error_code = error_code_.load(std::memory_order_acquire);
     std::lock_guard lock{info_mutex_};
     out.session_dir = session_dir_;
     out.last_error = last_error_;
@@ -458,6 +475,7 @@ inline void Recorder::write_marker_to_both(
 
 inline bool Recorder::start_session(RecorderStartConfig config) {
     if (config.session_root.empty() || config.client_id.empty()) {
+        set_error_code(RecorderErrorCode::Open);
         set_state(RecorderState::Error, "invalid start config");
         return false;
     }
@@ -466,17 +484,20 @@ inline bool Recorder::start_session(RecorderStartConfig config) {
 
     const auto session_dir = create_session_dir(config);
     if (session_dir.empty()) {
+        set_error_code(RecorderErrorCode::Open);
         set_state(RecorderState::Error, "cannot create session dir");
         return false;
     }
 
     auto up_writer = std::make_unique<Writer>(session_dir + "/mqtt_up.pb.zst");
     if (!up_writer->open()) {
+        set_error_code(error_code_from_errno(errno, RecorderErrorCode::Open));
         set_state(RecorderState::Error, "cannot open mqtt_up.pb.zst");
         return false;
     }
     auto down_writer = std::make_unique<Writer>(session_dir + "/mqtt_down.pb.zst");
     if (!down_writer->open()) {
+        set_error_code(error_code_from_errno(errno, RecorderErrorCode::Open));
         set_state(RecorderState::Error, "cannot open mqtt_down.pb.zst");
         return false;
     }
@@ -501,11 +522,13 @@ inline bool Recorder::start_session(RecorderStartConfig config) {
     if (!write_manifest(manifest_path_, manifest_)) {
         up_writer_.reset();
         down_writer_.reset();
+        set_error_code(RecorderErrorCode::Write);
         set_state(RecorderState::Error, "cannot write manifest");
         return false;
     }
     ++manifest_updates_;
     queue_depth_.store(0, std::memory_order_relaxed);
+    set_error_code(RecorderErrorCode::None);
     set_info(session_dir, {});
     set_state(RecorderState::Active);
     return true;
@@ -514,6 +537,7 @@ inline bool Recorder::start_session(RecorderStartConfig config) {
 inline void Recorder::stop_session() {
     if (up_writer_ == nullptr && down_writer_ == nullptr) {
         if (state_.load(std::memory_order_acquire) != RecorderState::Error) {
+            set_error_code(RecorderErrorCode::None);
             set_state(RecorderState::Inactive);
         }
         return;
@@ -551,8 +575,10 @@ inline void Recorder::stop_session() {
     }
     if (has_error) {
         ++write_errors_;
+        set_error_code(error_code_from_errno(first_error.sys_errno, RecorderErrorCode::Write));
         set_state(RecorderState::Error, "writer close failed");
     } else {
+        set_error_code(RecorderErrorCode::None);
         set_state(RecorderState::Inactive);
     }
 }
@@ -565,6 +591,7 @@ inline void Recorder::update_manifest() {
     manifest_.record_dropped = record_dropped_.load(std::memory_order_relaxed);
     if (!write_manifest(manifest_path_, manifest_)) {
         ++write_errors_;
+        set_error_code(RecorderErrorCode::Write);
         set_state(RecorderState::Error, "manifest write failed");
     } else {
         ++manifest_updates_;
@@ -573,6 +600,7 @@ inline void Recorder::update_manifest() {
 
 inline void Recorder::fail_session(const core::Error& error) {
     ++write_errors_;
+    set_error_code(error_code_from_errno(error.sys_errno, RecorderErrorCode::Write));
     const std::string text =
         std::string{core::error_code_name(error.code)} + ":" + std::string{error.context};
     manifest_.state = "error";
@@ -595,6 +623,20 @@ inline void Recorder::fail_session(const core::Error& error) {
     }
     record_dropped_ += dropped;
     set_state(RecorderState::Error, text);
+}
+
+inline void Recorder::set_error_code(RecorderErrorCode code) noexcept {
+    error_code_.store(code, std::memory_order_release);
+}
+
+inline RecorderErrorCode
+    Recorder::error_code_from_errno(int sys_errno, RecorderErrorCode fallback) noexcept {
+    switch (sys_errno) {
+    case ENOSPC: return RecorderErrorCode::DiskFull;
+    case EACCES:
+    case EPERM: return RecorderErrorCode::Permission;
+    default: return fallback;
+    }
 }
 
 inline void Recorder::set_state(RecorderState state, std::string error) {

@@ -112,6 +112,8 @@ struct NodeConfig {
     RecordConfig record;
     UiConfig ui;
     LogConfig log;
+    // 运行期 UI 修改 clientID 的持久化位置；由 main 从 DefaultPaths 填入。
+    std::string client_id_file;
 };
 
 inline std::string env_string(const char* name) {
@@ -164,6 +166,7 @@ inline NodeConfig default_config(const DefaultPaths& paths) {
     config.ipc.socket_path = paths.control_socket;
     config.record.session_root = paths.session_root;
     config.ui.socket_path = paths.ui_socket;
+    config.client_id_file = paths.client_id_file;
     return config;
 }
 

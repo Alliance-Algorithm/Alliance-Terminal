@@ -29,5 +29,15 @@ add_library(teleop_record INTERFACE)
 target_compile_features(teleop_record INTERFACE cxx_std_20)
 target_link_libraries(teleop_record INTERFACE teleop_core teleop_proto zstd::libzstd_shared)
 
+# B4b: UI 展示链路（header-only）
+add_library(teleop_uilink INTERFACE)
+target_compile_features(teleop_uilink INTERFACE cxx_std_20)
+target_link_libraries(
+    teleop_uilink
+    INTERFACE teleop_core
+              teleop_ipc
+              teleop_proto
+              teleop_log)
+
 # B4: add_subdirectory(node)
 add_subdirectory(node)

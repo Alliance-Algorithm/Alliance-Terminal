@@ -4,6 +4,7 @@ target_link_libraries(
     PRIVATE teleop_ipc_client
             teleop_mqtt
             teleop_record
+            teleop_uilink
             teleop_config
             teleop_log
             teleop_proto

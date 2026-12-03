@@ -47,7 +47,7 @@ void print_usage(const char* argv0) {
         "\n"
         "  --config PATH          TOML config (default: $XDG_CONFIG_HOME/teleop/node.toml)\n"
         "  --socket PATH          RMCS control socket\n"
-        "  --ui-socket PATH       UI socket (reserved for B4b)\n"
+        "  --ui-socket PATH       UI display/control socket\n"
         "  --broker URI           MQTT broker (default: tcp://192.168.12.1:3333)\n"
         "  --client-id ID         1..20 chars [A-Za-z0-9_-]\n"
         "  --session-root DIR     session root (default: ~/.local/share/teleop/sessions)\n"

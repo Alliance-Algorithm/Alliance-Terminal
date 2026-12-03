@@ -18,14 +18,16 @@ RoboMaster 自定义终端的操作端：把 RMCS 的控制数据经 MQTT 送进
 - **单槽**：状态类数据只保留最新一份，拥塞时覆盖而不是排队。
 - **隔离**：前端崩溃不影响控制转发与数据录制；通信进程崩溃由 systemd 拉起。
 
+链路优先级：**RMCS 上行 > UI 指令（QoS1，连接期间至少一次）> UI 展示（可丢）**；MQTT→RMCS 控制下行不经过 UI 队列。
+
 ## 当前进度
 
-- B0、B1、B5a、B2、B2b、B3、**B4a** 已完成；
-- `teleop-node` 已可运行：IPC ↔ MQTT ↔ 录制打通，`sim-demo.sh` 默认跑全链路；
-- B4b（`uilink` / 前端指令 / clientID UI 修改）未开始；
+- B0、B1、B5a、B2、B2b、B3、**B4a、B4b** 已完成；
+- `teleop-node` 已可运行：IPC ↔ MQTT ↔ 录制 + 单 UI 展示/控制链路打通，`sim-demo.sh` 默认跑全链路；
+- `uilink` 已可用：23 路下行、1 Hz 健康、录制启停、7 条指令、clientID 运行期修改；
 - I0 的 Link、组件、`launch-rmcs` 级和 60 B/600 s 延迟基线已通过；
 - **I0 runtime / 桥 D5 因 RMCS 运行时控制和下游消费未完成而暂时挂起**；
-- 下一阶段推进 B4b；
+- 下一阶段 B5b GUI/GPU 容器与 M0 视频 spike；
 - 当前延迟基线：不绑核 p50 0.137 ms、p99 0.282 ms、p99.9 0.452 ms；绑核会放大尾部；
 - B5b GUI/GPU 容器尚未开始；
 - 详细状态见[施工计划](docs/teleop-client-implementation-plan.md)，延迟结果见[延迟测试报告](docs/latency-test-report.md)。
@@ -160,8 +162,11 @@ cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 systemctl --user start teleop-node
 journalctl --user -u teleop-node -f
 
-# 前台调试（等前端/录制控制；需要 UI 时由 UI 发 START_RECORD）
+# 前台调试：监听 ui.sock；record.mode=ui 时由前端发 START_RECORD
 ./build/dev/src/node/teleop-node --config ~/.config/teleop/node.toml
+
+# UI 链路自测（无 Qt 前端；测试内起 broker/referee-sim/node）
+ctest --test-dir build/dev -R integration_ui_link --output-on-failure
 
 # 无 UI 自测：自动录制 10 s（需要终端桥或 teleop-sim）
 # 注意：/tmp/teleop-sim/control.sock 由 teleop-sim/真桥创建，node 不会创建它。
