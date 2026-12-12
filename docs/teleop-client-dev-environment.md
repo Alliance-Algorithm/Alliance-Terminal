@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v0.4（B5b 落地） |
-| 日期 | 2026-12-04 |
-| 状态 | 环境已落地：`dev` 镜像包含 GUI 依赖；VS Code / 终端均可挂宿主显示，硬件验收留目标机 |
+| 文档版本 | v0.5（B5b 验收完成） |
+| 日期 | 2026-12-12 |
+| 状态 | B5b 前端开发环境已验收：`dev` 镜像包含 GUI 依赖；终端与 VS Code 均可显示软件窗口 |
 | 适用范围 | 本仓库的开发、单测、集成测试、CI；含 RMCS 终端桥的 socket 部署 |
 | 关联文档 | `teleop-client-architecture.md`（v1.14）、`ipc-protocol.md`（v1.1） |
 
@@ -408,7 +408,7 @@ terminal_bridge:
 
 - **容器做编译 / 单测 / 集成 / CI**：没有版本不一致的问题。
 - **GUI 开发**：24.04 容器挂宿主 X11/Wayland，软件渲染即可；Qt/GStreamer/字体都在镜像里。
-- **硬解验收**：必须在 24.04 + `/dev/dri` 目标机用同一镜像；不要在 26.04 宿主上挂 GPU 后判断 VA-API 结果。
+- **硬解验收**：在目标机原生环境（24.04+、目标 GPU 驱动、`/dev/dri`）做；开发机容器只做软件 GUI，不用于硬解结论。
 - **出包用 24.04**：glibc 版本决定产物能跑在哪些机器上——在 26.04 上编出来的二进制，到 24.04 / 22.04 上会直接起不来（`GLIBC_2.xx not found`）。
 
 ### 12.4 10 分钟自检（在宿主上跑）
@@ -441,7 +441,7 @@ docker run --rm -it --network=host \
 
 ---
 
-## 13. B5b 落地（2026-12-04）
+## 13. B5b 落地与验收（2026-12-04 落地 / 2026-12-12 验收）
 
 ### 13.1 镜像
 
@@ -474,14 +474,7 @@ cmake --build --preset dev --target gui_smoke
 - 没有 `/dev/dri` 时打印警告并使用软件渲染；
 - `--gpu` 强制要求 `/dev/dri`，缺失直接失败。
 
-24.04 + GPU 目标机：
-
-```bash
-./docker/dev-shell.sh --gui --gpu
-```
-
-VS Code 的 GPU 验收需要在该目标机的 `runArgs` 中加 `--device=/dev/dri` 和对应的
-`render/video` gid；默认配置不挂 DRI，避免无 GPU 宿主起不来。
+B5b 只验开发环境；开发机没有 `/dev/dri` 时 `QSG_INFO` 显示 `llvmpipe` 是预期结果。GPU 硬件解码与目标机 AppImage/deb 属于目标原生运行环境，不在本批。
 
 VS Code：
 
@@ -491,16 +484,20 @@ VS Code：
 - 默认不自动弹窗。
 - X11-only 宿主：在 devcontainer 中增加 `/tmp/.X11-unix` 挂载并设 `QT_QPA_PLATFORM=xcb`。
 
-### 13.3 当前验收状态
+### 13.3 验收结果（2026-12-12 已执行）
 
-| 项 | 当前 26.04 宿主 | 24.04 + `/dev/dri` 目标机 |
-|---|---|---|
-| 容器构建 | ✅ | ✅ |
-| Qt/QML 软件窗口 | ✅ | ✅ |
-| VA/GStreamer 插件包 | ✅ 已安装 | ✅ |
-| `gst-inspect-1.0 vah265dec` | ❌ 无 DRI 时插件 0 features | 待验收 |
-| `vainfo` | ❌ 无设备 | 待验收 |
-| 非 llvmpipe | ❌ 软件 | 待验收 |
-| 1080p60 / 硬解延迟 | ❌ 不做 | 待验收 |
+| 检查 | 实际结果 |
+|---|---|
+| 镜像 | `teleop-dev:24.04`，`sha256:6ae5454b…` |
+| Qt / GStreamer | Qt 6.4.2 / GStreamer 1.24.2 |
+| GStreamer 元素 | `qml6glsink`、`avdec_h265`、`x265enc` 存在 |
+| CJK 字体 | `fonts-noto-cjk` 可用 |
+| Wayland 软件窗口 | `gui-smoke window ready` |
+| X11/xcb 软件窗口 | `gui-smoke window ready` |
+| QSG 渲染器 | `llvmpipe`（开发机无 `/dev/dri`，预期） |
+| VS Code devcontainer | `gui-smoke window ready` |
+| `ctest --preset dev` | 20/20 |
 
-> B5b 的“代码/软件路径”已完成；硬件验收项明确留到目标机，不阻塞 M0/M3 的软件开发。
+完整命令、输出与逐项结论见 [B5b 前端开发环境验收记录](b5b-acceptance.md)。
+
+> 开发机保持单一 `teleop-dev:24.04` 镜像；不新增 GPU stage。GPU 硬解和目标 AppImage/deb 不在 B5b 范围内。

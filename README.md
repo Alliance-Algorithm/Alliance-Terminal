@@ -22,14 +22,15 @@ RoboMaster 自定义终端的操作端：把 RMCS 的控制数据经 MQTT 送进
 
 ## 当前进度
 
-- B0、B1、B5a、B2、B2b、B3、**B4a、B4b**、**B5b 开发容器** 已完成；
+- B0、B1、B5a、B2、B2b、B3、**B4a、B4b**、**B5b 前端开发环境** 已完成；
 - `teleop-node` 已可运行：IPC ↔ MQTT ↔ 录制 + 单 UI 展示/控制链路打通，`sim-demo.sh` 默认跑全链路；
 - `uilink` 已可用：23 路下行、1 Hz 健康、录制启停、7 条指令、clientID 运行期修改；
 - I0 的 Link、组件、`launch-rmcs` 级和 60 B/600 s 延迟基线已通过；
 - **I0 runtime / 桥 D5 因 RMCS 运行时控制和下游消费未完成而暂时挂起**；
 - 下一阶段 M0 图传 spike；
 - 当前延迟基线：不绑核 p50 0.137 ms、p99 0.282 ms、p99.9 0.452 ms；绑核会放大尾部；
-- 24.04 GUI 开发容器已可用（Qt/GStreamer/VA-API + `--gui`）；硬件验收留 24.04 + `/dev/dri` 目标机；
+- B5b 前端开发环境验收已通过：`teleop-dev:24.04` 上 Wayland/X11 软件窗口、VS Code devcontainer、Qt/GStreamer/CJK、`ctest --preset dev` 20/20；记录见 [B5b 验收记录](docs/b5b-acceptance.md)；
+- `rmcs-runtime` 联调步骤见 [runtime 联调验收方案](docs/rmcs-runtime-verification-plan.md)；
 - 详细状态见[施工计划](docs/teleop-client-implementation-plan.md)，延迟结果见[延迟测试报告](docs/latency-test-report.md)。
 
 ## 通信结构
@@ -298,7 +299,7 @@ mosquitto -c docker/mosquitto.conf &
 ./build/dev/tools/teleop_sim/teleop-sim --socket /tmp/teleop-sim/control.sock --drop-every 3
 ```
 
-> B3 不做图传模拟；UDP 3334 的假图传留到 M0/B5b 的前端视频联调。`referee-sim` 用 Paho `MQTTAsync` 发 23 路下行、收 8 路上行（v1 不实现 `KeyboardMouseControl`）。
+> B3 不做图传模拟；UDP 3334 的假图传留到 M0 的前端视频联调。`referee-sim` 用 Paho `MQTTAsync` 发 23 路下行、收 8 路上行（v1 不实现 `KeyboardMouseControl`）。
 
 ## 目录
 
