@@ -2,11 +2,11 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v0.5（B5b 验收完成） |
-| 日期 | 2026-12-12 |
-| 状态 | B5b 前端开发环境已验收：`dev` 镜像包含 GUI 依赖；终端与 VS Code 均可显示软件窗口 |
+| 文档版本 | v0.6（B5b 验收 + M3a 前端 CI） |
+| 日期 | 2026-12-15 |
+| 状态 | B5b 前端开发环境已验收；M3a 前端 CI 作业已写入 workflow，本地 dev/ci 预设通过；24.04 目标机 systemd/托盘验收待执行 |
 | 适用范围 | 本仓库的开发、单测、集成测试、CI；含 RMCS 终端桥的 socket 部署 |
-| 关联文档 | `teleop-client-architecture.md`（v1.14）、`ipc-protocol.md`（v1.1） |
+| 关联文档 | `teleop-client-architecture.md`（v1.14）、`ipc-protocol.md`（v1.1）、[项目现状](project-status.md) |
 
 ---
 
@@ -88,7 +88,7 @@ VA-API 硬解验收必须换到 24.04 + `/dev/dri` 的目标机。
 | protobuf | Conan 固定 ≥3.21 | **发行版 3.21 即可**；将来要求更高版本再引 Conan |
 | 开发环境 | 无 | 本文 |
 
-> 这三处已于主文档 **v1.3** 同步；主文档当前为 **v1.4**（协议落地后回填）。
+> 这三处已于主文档 **v1.3** 同步；主文档当前为 **v1.14**（协议、实现和交付回填后已多次版本递增）。
 
 ---
 
@@ -342,24 +342,25 @@ terminal_bridge:
 | 1 | `qml6glsink` 是否可用 | **有包**（`gstreamer1.0-qt6`，GStreamer Good） | 装上即可；fallback 仍保留 |
 | 2 | Qt Charts 是否打包 | 24.04 仓库有 `qt6-charts-dev` | 装上即可 |
 | 3 | Quick 3D 是否打包 | 24.04 仓库有；**但 v1 不做 3D** | 不影响 v1 |
-| 4 | 宿主是否统一 24.04 | **未确认**；当前开发机是 26.04 | 见 §2.2 与新增 §12 |
+| 4 | 宿主是否统一 24.04 | **不统一**：开发机 26.04，发布/验收基线 24.04 | 见 §2.2 与 §12；26.04 仅作开发 |
 | 5 | 镜像体积（预计 2–3 GB） | 可接受 | 拉取时间较长，可用 registry 缓存缓解 |
 | 6 | arm64 / Apple Silicon | **v0 不支持** | 只能编译 + 单测，无 VA-API |
-| 7 | 是否提供 `devcontainer.json` | 待定 | 影响 VS Code / CLion 用户上手成本 |
+| 7 | 是否提供 `devcontainer.json` | **已提供并验收**（B5b） | 支持 VS Code / CLion Reopen in Container |
 
 ---
 
-## 10. 后续交付物（本文不含）
+## 10. 交付物现状（2026-12-15）
 
-| 交付物 | 内容 |
+| 交付物 | 现状 |
 |---|---|
-| `docker/Dockerfile` | `base` / `dev` / `ci` 三阶段 |
-| `docker/dev-shell.sh` | 带 `--gui` 挂载与参数的启动脚本 |
-| `scripts/gui-smoke.sh` + `tools/gui-smoke.qml` | Qt Quick 显示验证 |
-| `docker-compose.yml` | 故障注入用三服务编排 |
-| `.devcontainer/devcontainer.json` | IDE 集成 |
-| `.github/workflows/ci.yml` | 矩阵构建、sanitizer、fuzz、Release |
-| 主文档 v1.3（已完成） | Qt 6.4、protobuf 走发行版、引用本文；主文档现已到 **v1.4** |
+| `docker/Dockerfile` | ✅ `base` / `dev` / `ci` 三阶段 |
+| `docker/dev-shell.sh` | ✅ 带 `--gui` 挂载与参数 |
+| `scripts/gui-smoke.sh` + `tools/gui-smoke.qml` | ✅ Qt Quick 显示验证 |
+| `docker-compose.yml` | ❌ 未做；故障注入仍靠手动多容器 |
+| `.devcontainer/devcontainer.json` | ✅ B5b 验收通过 |
+| `.github/workflows/ci.yml` | ✅ 基础 CI 已存在；2026-12-14 新增 dev 镜像 frontend 作业；矩阵构建、sanitizer、fuzz、Release 仍未做 |
+| 主文档（架构文档） | ✅ 已到 v1.14；Qt 6.4、protobuf 发行版、容器引用已同步 |
+| [项目现状](project-status.md) | ✅ 2026-12-15 新增，按实现推断状态 |
 
 ---
 
@@ -499,5 +500,16 @@ VS Code：
 | `ctest --preset dev` | 20/20 |
 
 完整命令、输出与逐项结论见 [B5b 前端开发环境验收记录](b5b-acceptance.md)。
+
+
+### 13.4 M3a 前端 CI（2026-12-15）
+
+- `.github/workflows/ci.yml` 的 `build-and-test` 仍在精简 `ci` 镜像上运行，并显式设置
+  `TELEOP_BUILD_FRONTEND=OFF`。
+- 新增 `frontend` 作业使用 `dev` 镜像，设置 `TELEOP_BUILD_FRONTEND=ON`，执行
+  `cmake --preset ci` 与 `ctest --preset ci`。
+- `ui_smoke` 使用 offscreen + software 后端；它通过 `--smoke` 加载 QML 后退出，不依赖显示器。
+- 本地 dev/ci 容器均已验证 24/24；GitHub frontend 作业截至 2026-12-15 尚未实际运行。
+- 目标机的 systemd 服务与托盘显示不在 CI 内，必须在 24.04 目标机实机验收。
 
 > 开发机保持单一 `teleop-dev:24.04` 镜像；不新增 GPU stage。GPU 硬解和目标 AppImage/deb 不在 B5b 范围内。

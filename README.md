@@ -22,16 +22,17 @@ RoboMaster 自定义终端的操作端：把 RMCS 的控制数据经 MQTT 送进
 
 ## 当前进度
 
-- B0、B1、B5a、B2、B2b、B3、**B4a、B4b**、**B5b 前端开发环境** 已完成；
+- B0、B1、B5a、B2、B2b、B3、**B4a、B4b**、**B5b 前端开发环境**、**M3a 前端壳与运行形态** 代码已完成；
 - `teleop-node` 已可运行：IPC ↔ MQTT ↔ 录制 + 单 UI 展示/控制链路打通，`sim-demo.sh` 默认跑全链路；
 - `uilink` 已可用：23 路下行、1 Hz 健康、录制启停、7 条指令、clientID 运行期修改；
+- `teleop-client` 最小前端壳已可用：UI link 客户端、QML 状态界面、托盘、单实例唤回、systemd 用户服务控制与安装脚本；开发容器 `ctest` 24/24，新增 frontend CI 作业；24.04 目标机的 systemd/托盘实机验收待执行；
 - I0 的 Link、组件、`launch-rmcs` 级和 60 B/600 s 延迟基线已通过；
 - **I0 runtime / 桥 D5 因 RMCS 运行时控制和下游消费未完成而暂时挂起**；
-- 下一阶段 M0 图传 spike；
+- 下一阶段 M0 图传 spike；24.04 目标机执行 M3a 的 systemd/托盘验收；
 - 当前延迟基线：不绑核 p50 0.137 ms、p99 0.282 ms、p99.9 0.452 ms；绑核会放大尾部；
 - B5b 前端开发环境验收已通过：`teleop-dev:24.04` 上 Wayland/X11 软件窗口、VS Code devcontainer、Qt/GStreamer/CJK、`ctest --preset dev` 20/20；记录见 [B5b 验收记录](docs/b5b-acceptance.md)；
 - `rmcs-runtime` 联调步骤见 [runtime 联调验收方案](docs/rmcs-runtime-verification-plan.md)；
-- 详细状态见[施工计划](docs/teleop-client-implementation-plan.md)，延迟结果见[延迟测试报告](docs/latency-test-report.md)。
+- 详细状态见[项目现状（代码推断）](docs/project-status.md)和[施工计划](docs/teleop-client-implementation-plan.md)，延迟结果见[延迟测试报告](docs/latency-test-report.md)。
 
 ## 通信结构
 
@@ -211,11 +212,28 @@ ctest --test-dir build/dev -R integration_ui_link --output-on-failure
     --broker tcp://127.0.0.1:1883 \
     --record-mode auto --duration 10
 
-# 前端（M3）
+# 前端壳（M3a）；无 node 时显示等待并退避重连
 ./build/dev/src/app/teleop-client
 ```
 
-安装为 systemd 用户服务：
+### 用户级安装（24.04 目标机）
+
+一键安装通信进程的 `systemd --user` 服务、前端桌面入口/托盘入口、QML 与图标：
+
+```bash
+# 目标机先构建开发镜像并编译出 build/dev
+./scripts/install-user.sh --build-dir build/dev --autostart
+
+systemctl --user status teleop-node
+journalctl --user -u teleop-node -f
+~/.local/bin/teleop-client
+```
+
+脚本只写当前用户目录，不使用 sudo；已有的 `~/.config/teleop/node.toml` 不会覆盖。
+目标机需要 Qt 6.4/QML 运行库（AppImage 打包留到 M4）；`--autostart` 会额外写入
+`~/.config/autostart/teleop-client.desktop`。
+
+手工安装为 systemd 用户服务（不使用安装脚本时）：
 
 ```bash
 install -Dm755 build/dev/src/node/teleop-node ~/.local/bin/teleop-node
@@ -230,9 +248,9 @@ journalctl --user -u teleop-node -f
 | 项 | 路径 |
 |---|---|
 | 通信进程配置 | `~/.config/teleop/node.toml` |
-| 前端配置 | `~/.config/teleop/ui.toml` |
+| 前端配置 | `~/.config/teleop/ui.toml`（预留，M3a 尚未使用） |
 | systemd unit | `packaging/systemd/teleop-node.service` |
-| socket | `~/.local/state/teleop/run/`（`rmcs/control.sock`、`ui.sock`） |
+| socket | `~/.local/state/teleop/run/`（`rmcs/control.sock`、`ui.sock`、`teleop-client.sock`） |
 | 录制会话 | `~/.local/share/teleop/sessions/<时间戳>/` |
 
 ### IPC 探针
@@ -324,6 +342,7 @@ docs/       设计文档
 | [日志规范](docs/logging.md) | `[时间][类别][模块]` 格式、模块名、记录边界 |
 | [延迟测试报告](docs/latency-test-report.md) | 测量口径、工具、01–06 绑核对比与结论 |
 | [IPC 协议](docs/ipc-protocol.md) | 控制链路帧格式、payload 边界、终端桥契约、rmcs-runtime 部署 |
+| [项目现状（代码推断）](docs/project-status.md) | 以代码/测试为准的当前实现、计划进度、缺口与挂起项 |
 | [施工计划](docs/teleop-client-implementation-plan.md) | 批次划分、目录、验收标准与进度追踪 |
 | [PR #2 审查修复记录](docs/coderabbit-pr2-fixes.md) | CodeRabbit 必须项修复、可选项保留原因与验证边界 |
 | [AI 助手约定](Agent.md) | 提交格式、header-only、注释规则、代码与架构约束 |

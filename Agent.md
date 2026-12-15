@@ -18,6 +18,7 @@ RoboMaster 自定义终端的操作端客户端：两个进程（通信进程 + 
 | 3 | `docs/teleop-client-implementation-plan.md` | 当前批次、目录、验收标准 |
 | 4 | `docs/teleop-client-dev-environment.md` | 环境基线、容器参数、发布兼容性 |
 | 5 | `docs/ipc-protocol.md` | IPC 线格式、payload 边界、终端桥契约、rmcs-runtime 部署（**共用文档**，桥仓有同内容副本） |
+| 6 | `docs/project-status.md` | 从代码推断的当前实现、计划进度、差距与挂起项（状态快照） |
 
 ---
 

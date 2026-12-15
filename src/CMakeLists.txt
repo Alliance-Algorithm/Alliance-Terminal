@@ -41,3 +41,7 @@ target_link_libraries(
 
 # B4: add_subdirectory(node)
 add_subdirectory(node)
+
+if(TELEOP_BUILD_FRONTEND)
+    add_subdirectory(app)
+endif()

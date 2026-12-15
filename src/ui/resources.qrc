@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/">
+    <file alias="teleop-client.png">icons/teleop-client.png</file>
+  </qresource>
+</RCC>

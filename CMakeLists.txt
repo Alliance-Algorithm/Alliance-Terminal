@@ -29,6 +29,7 @@ endif()
 
 option(TELEOP_WERROR "把警告当错误" OFF)
 option(TELEOP_BUILD_TOOLS "构建模拟器与工具" ON)
+option(TELEOP_BUILD_FRONTEND "构建 Qt 前端" ON)
 
 # ccache：装了就用；容器里 /ccache 是持久卷
 find_program(TELEOP_CCACHE ccache)
@@ -108,3 +109,4 @@ message(STATUS "  werror     : ${TELEOP_WERROR}")
 message(STATUS "  lto        : ${CMAKE_INTERPROCEDURAL_OPTIMIZATION}")
 message(STATUS "  ccache     : ${TELEOP_CCACHE}")
 message(STATUS "  tools      : ${TELEOP_BUILD_TOOLS}")
+message(STATUS "  frontend   : ${TELEOP_BUILD_FRONTEND}")

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Alliance Terminal
+Comment=RoboMaster teleoperation client
+Exec="@EXEC@"
+Icon=@ICON@
+Terminal=false
+Categories=Utility;Development;
+StartupNotify=true
+StartupWMClass=teleop-client

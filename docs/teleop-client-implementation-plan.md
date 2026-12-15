@@ -2,10 +2,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档版本 | v1.20 |
-| 状态 | **施工中**（B0、B1、B5a、B2、B2b、B3、**B4a、B4b**、**B5b 前端开发环境** 已完成；I0 Link/组件/launch 和 600 s 基线已通过，**runtime 因外部依赖挂起**；下一阶段 M0） |
-| 日期 | 2026-12-12 |
-| 关联文档 | `teleop-client-architecture.md`（v1.14）、`custom-terminal-protocol.md`、`teleop-client-dev-environment.md`（v0.5）、`ipc-protocol.md`（v1.1）、`logging.md`、[B5b 验收记录](b5b-acceptance.md)、[runtime 联调验收方案](rmcs-runtime-verification-plan.md) |
+| 文档版本 | v1.22 |
+| 状态 | **施工中**（B0、B1、B5a、B2、B2b、B3、**B4a、B4b**、**B5b 前端开发环境**、**M3a 前端壳与运行形态** 代码完成；M3a 的 24.04 目标机 systemd/托盘验收待执行；I0 Link/组件/launch 和 600 s 基线已通过，**runtime 因外部依赖挂起**；下一阶段 M0） |
+| 日期 | 2026-12-15 |
+| 关联文档 | `teleop-client-architecture.md`（v1.14）、`custom-terminal-protocol.md`、`teleop-client-dev-environment.md`（v0.6）、`ipc-protocol.md`（v1.1）、`logging.md`、[B5b 验收记录](b5b-acceptance.md)、[runtime 联调验收方案](rmcs-runtime-verification-plan.md)、[项目现状（代码推断）](project-status.md) |
 
 > 本文是"**怎么建**"的施工图：顺序、目录、批次、验收标准。
 > "**为什么这么设计**"在架构文档里，本文不重复。
@@ -18,8 +18,8 @@
 | 项 | 结论 |
 |---|---|
 | 施工顺序 | **先把 IPC 两端闭环，再做其余**：协议层 → IPC 库 → 客户端 IPC 策略 + 终端桥 → 两端联调 → 模拟器 → 通信进程的 MQTT/录制/UI；Qt 与视频放到 M0/M3 |
-| 批次 | **B0 ~ B5 + B2b + I0**；桥仓 D0–D5 是外部并行批次 |
-| 工期估算 | B0 0.5、B1 1.5、B5a 0.5、B2 1.5、B2b 1.5、I0 0.5–1、B3 1、B4 2.5（B4a/B4b 已完成）、B5b 0.5（已完成）（客户端合计 6–7 天；桥仓约 3 天，并行） |
+| 批次 | **B0 ~ B5 + B2b + I0 + M3a**；桥仓 D0–D5 是外部并行批次 |
+| 工期估算 | B0 0.5、B1 1.5、B5a 0.5、B2 1.5、B2b 1.5、I0 0.5–1、B3 1、B4 2.5（B4a/B4b 已完成）、B5b 0.5（已完成）、M3a 3–4（F0/F1，代码完成）（客户端合计 9–11 天；桥仓约 3 天，并行） |
 | 优先目标 | **先**让 `ipc_probe` ↔ 终端桥跑通 75/50 Hz、重连、故障注入；**再**用模拟器跑通 MQTT 端到端并落出 `mqtt_up.pb.zst` / `mqtt_down.pb.zst` |
 | v1 明确不做 | 3D 地图、键鼠输入、多客户端、音频、云端 |
 
@@ -37,11 +37,11 @@ B0 骨架
         │           └─► 桥仓 D0–D5（外部，vendor snapshot）
         │                    └─► I0（与 B2b 汇合）
         │                          └─► B3 两个模拟器 ──► B4 通信进程（MQTT/录制/UI）
-        │                                                  └─► B5b 前端开发环境 ──► M0 视频 spike ──► M3 前端
+        │                                                  └─► B5b 前端开发环境 ──► M3a 前端壳/运行形态 ──► M0 视频 spike ──► M3 前端
         └─► （B3 的 MQTT 侧也可以只依赖 rm_proto，但 IPC 两端优先）
 ```
 
-> **当前优先**：B4a/B4b、B5b 已完成（node/MQTT/录制/uilink/UI 指令/clientID + 26.04 前端开发容器）；I0 的 Link/组件/launch 级已通过，`rmcs-runtime` 运行时仍挂起；下一阶段 M0 视频 spike。桥仓不是本计划的批次，D0–D5 见桥仓 `docs/design.md`。
+> **当前优先**：B4a/B4b、B5b、M3a 前端壳/运行形态代码已完成（node/MQTT/录制/uilink/UI 指令/clientID + 26.04 前端开发容器 + 最小前端壳/托盘/systemd 安装）；M3a 的 24.04 目标机 systemd/托盘验收待执行。I0 的 Link/组件/launch 级已通过，`rmcs-runtime` 运行时仍挂起；下一阶段 M0 视频 spike。桥仓不是本计划的批次，D0–D5 见桥仓 `docs/design.md`。
 >
 > **验收记录**：B5b 的实际执行步骤与结果见 [B5b 前端开发环境验收记录](b5b-acceptance.md)；`rmcs-runtime` 联调见 [runtime 联调验收方案](rmcs-runtime-verification-plan.md)。
 
@@ -306,6 +306,22 @@ ctest -R 'frame|seqpacket|session|control_link|ipc_headers'
 | 验收 | 2026-12-12 已执行，记录见 [B5b 验收记录](b5b-acceptance.md) |
 | 不做 | GPU 硬件解码、目标机 AppImage/deb；这些属于目标原生运行环境，不在 B5b |
 
+
+### M3a 前端壳与运行形态（F0/F1，2026-12-14）
+
+| 项 | 内容 |
+|---|---|
+| 目标 | 提供一个能打开并连接 UI link 的最小 `teleop-client` 桌面壳；完成 `teleop-node` 的 `systemd --user` 服务化、前端托盘常驻、桌面入口和用户级安装 |
+| 交付物 | `src/uilink/ui_client.hpp`；`src/ui/{app_bridge,telemetry_store}.hpp`；`src/ui/qml/**`（主窗口、Theme、HealthPanel、HealthWindow、SettingsWindow）；`src/app/**`；`packaging/desktop/teleop-client.desktop.in`；`scripts/install-user.sh`；`src/ui/icons/teleop-client.png` |
+| 出口条件 | 24.04 目标机：`teleop-node` unit active、登录自启、`kill -9` 自动拉起、`systemctl stop` 优雅退出；`teleop-client` 能握手并显示 LINK/IPC/MQTT/REC/Health，托盘菜单、关闭隐藏到托盘、第二实例唤回、node 控制、健康小窗和只读设置可用；`ctest` 的 dev/ci 全绿 |
+| 验收 | 开发容器（Ubuntu 24.04）已执行：`ctest --preset dev` 24/24；新增 frontend CI 作业（dev 镜像）。**24.04 目标机的 systemd/托盘最终验收待执行** |
+| 估算 | 3–4 天 |
+| 不做 | 视频/完整遥测面板/Qt Charts/7 条指令表单/回放/AppImage/deb/主题切换/clientID 编辑 |
+
+> 应用类使用 `QApplication`，因为托盘依赖 `QSystemTrayIcon`（QtWidgets）。`--smoke` 加载 QML 后退出，用于无显示器 CI；目标机 Qt 运行时仍需 24.04 的 Qt 6.4/QML 模块，AppImage 留到 M4。
+>
+> 托盘在 24.04 GNOME Wayland 实际显示、`systemctl --user enable/restart` 和真实目标机重启场景不在本容器的验证范围；交付记录中必须保留目标机验收项。
+
 ---
 
 ## 7. 验收与 DoD
@@ -370,10 +386,11 @@ ls ~/.local/share/teleop/sessions/*/   # 应有 mqtt_up.pb.zst / mqtt_down.pb.zs
 | B3 模拟器 | ✅ 完成 | 2026-11-29 | `teleop_sim`（75 Hz UpData / 1 Hz Health / 收 50 Hz DownData / 断连·慢读·停发注入）+ `referee_sim`（Paho `MQTTAsync`，23 路下行 85 msg/s、8 路上行解码计数）+ `sim-demo.sh --dry-run`；容器内 `dev`/`ci` 全绿，CI 增加 5 s dry-run；图传模拟推迟到 M0 |
 | B4 通信进程 | ✅ 完成 | 2026-12-03 | **B4a+B4b 完成**：IPC ↔ MQTT ↔ 录制 + 单 UI 展示/控制；Hello/Ack、23 路单槽、Health、RecordState、7 条指令、录制控制、clientID 运行期切换；`dev`/`ci` 20/20；4 个集成测试；systemd 实机停启待宿主验收 |
 | B5b 前端开发环境 | ✅ 完成 | 2026-12-12 | 单一 `teleop-dev:24.04`（Qt 6.4.2 / GStreamer 1.24.2）；Wayland 与 X11 `gui-smoke` 均通过；devcontainer 通过；QSG 为 llvmpipe（开发机无 `/dev/dri`，预期）；CJK 字体可用；`ctest --preset dev` 20/20；记录见 [b5b-acceptance.md](b5b-acceptance.md) |
+| M3a 前端壳与运行形态 | 🟡 代码完成，待目标机验收 | 2026-12-14 | F0 前端壳 + F1 运行形态：UI link 客户端、TelemetryStore、QML 壳、托盘/桌面入口、systemd 用户服务安装脚本；dev 容器 `ctest` 24/24；frontend CI 作业；24.04 目标机 systemd/托盘验收待执行 |
 
 > 状态用 ⬜ 未开始 / 🟡 进行中 / ✅ 完成 / ⏸ 挂起 / ⛔ 受阻。每批完成后在此追加一行结论（做了什么、没做什么、遗留什么）。
 >
-> B2 的协议与范围已在 v1.3 定稿并落地（代码见 `libs/teleop_ipc`）；B2b 已完成；I0 的非 runtime 部分已通过。终端桥另见其独立仓的文档，不计入本表。B3、B4a、B4b、B5b 已完成，下一阶段 M0；I0 runtime 等外部依赖完成后再恢复。
+> B2 的协议与范围已在 v1.3 定稿并落地（代码见 `libs/teleop_ipc`）；B2b 已完成；I0 的非 runtime 部分已通过。终端桥另见其独立仓的文档，不计入本表。B3、B4a、B4b、B5b、M3a 代码已完成，下一阶段 M0；M3a 的 24.04 目标机 systemd/托盘验收待执行；I0 runtime 等外部依赖完成后再恢复。当前状态以 [项目现状（代码推断）](project-status.md) 为准。
 
 ### 9.1 延迟测量（2026-11-22）
 
@@ -504,3 +521,5 @@ RMCS 运行时控制负责人和下游 `CustomByteBlock` 消费组件尚未完�
 | v1.18 | 2026-12-04 | **B5b 代码落地**：GUI 依赖并入 24.04 `dev` 镜像；`dev-shell.sh --gui`；devcontainer 显示挂载；`gui_smoke` + `gui-smoke.qml`；软件 Qt 窗口通过；GPU 验收留 24.04 + `/dev/dri` 目标机 |
 | v1.19 | 2026-12-12 | 新增 B5b 与 runtime 验收方案草稿；v1.20 将 B5b 部分收敛为实际执行记录 |
 | v1.20 | 2026-12-12 | **B5b 收口**：B5b-dev 验收完成（Wayland/X11/devcontainer、Qt/GStreamer/CJK、20/20），记录见 [b5b-acceptance.md](b5b-acceptance.md)；明确单一 `dev` 镜像、不新增 GPU stage；GPU 硬件解码/目标 AppImage 移出 B5b |
+| v1.21 | 2026-12-14 | **M3a 前端壳与运行形态（F0/F1）代码落地**：UI link 客户端、TelemetryStore、QML 壳、托盘/桌面入口、systemd 用户服务控制与安装脚本；dev 容器 `ctest` 24/24；新增 frontend CI 作业；24.04 目标机 systemd/托盘验收待执行 |
+| v1.22 | 2026-12-15 | 新增 [项目现状（代码推断）](project-status.md)；同步开发容器文档 v0.6、M3a 前端 CI 与 Qt/版本引用的旧口径；M3a 仍为代码完成、目标机验收待执行 |
