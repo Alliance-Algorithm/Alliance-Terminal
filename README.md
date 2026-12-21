@@ -338,6 +338,7 @@ docs/       设计文档
 |---|---|
 | [架构与选型](docs/teleop-client-architecture.md) | 三进程、链路、协议、录制、可靠性 |
 | [自定义终端协议](docs/custom-terminal-protocol.md) | 官方 32 个 topic 的整理稿与实现要点 |
+| [前端界面设计](docs/teleop-client-ui-design.md) | 主界面布局、视角配色、数据映射与预留区 |
 | [开发容器](docs/teleop-client-dev-environment.md) | 环境基线、容器参数、发布兼容性 |
 | [日志规范](docs/logging.md) | `[时间][类别][模块]` 格式、模块名、记录边界 |
 | [延迟测试报告](docs/latency-test-report.md) | 测量口径、工具、01–06 绑核对比与结论 |

@@ -8,6 +8,8 @@ add_executable(
     single_instance.hpp
     tray_controller.hpp
     ../ui/app_bridge.hpp
+    ../ui/dashboard_model.hpp
+    ../ui/message_formatter.hpp
     ../ui/telemetry_store.hpp
     ../ui/resources.qrc)
 

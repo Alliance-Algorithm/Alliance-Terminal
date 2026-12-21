@@ -38,6 +38,9 @@ target_link_libraries(test_ui_client PRIVATE teleop_uilink)
 teleop_add_unit_test(test_telemetry_store unit/test_telemetry_store.cpp)
 target_link_libraries(test_telemetry_store PRIVATE teleop_uilink)
 
+teleop_add_unit_test(test_dashboard_model unit/test_dashboard_model.cpp)
+target_link_libraries(test_dashboard_model PRIVATE teleop_uilink)
+
 # 公共头文件用生产告警策略（ci 下含 -Werror）单独编一遍
 add_executable(test_ipc_headers unit/test_ipc_headers.cpp)
 target_link_libraries(test_ipc_headers PRIVATE teleop_ipc_client teleop_core teleop_ipc teleop_options)
