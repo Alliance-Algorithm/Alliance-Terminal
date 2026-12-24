@@ -4,6 +4,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <csignal>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +32,9 @@ namespace ipc = terminal::ipc;
 namespace link = terminal::link;
 
 std::int64_t g_log_start_ns = 0;
+volatile std::sig_atomic_t g_stop = 0;
+
+void on_signal(int) { g_stop = 1; }
 
 void log_line(const char* level, const char* module, const char* format, ...) {
     const auto now = core::now_ns();
@@ -231,26 +235,35 @@ std::string json_escape(std::string_view text) {
     std::string out;
     out.reserve(text.size());
     for (const char value : text) {
+        const auto ch = static_cast<unsigned char>(value);
         switch (value) {
         case '"': out += "\\\""; break;
         case '\\': out += "\\\\"; break;
         case '\n': out += "\\n"; break;
         case '\r': out += "\\r"; break;
         case '\t': out += "\\t"; break;
-        default: out.push_back(value); break;
+        default:
+            if (ch < 0x20U) {
+                char buf[8]{};
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+                out += buf;
+            } else {
+                out.push_back(value);
+            }
+            break;
         }
     }
     return out;
 }
 
-void write_run_metadata(
+bool write_run_metadata(
     const Options& options, const std::string& run_id, const std::string& started_utc,
     std::int64_t start_ns, const ipc::Stats& stats, const LatencySummary& latency,
     std::uint64_t record_samples, std::uint64_t warmup_samples, std::string_view protocol_rev) {
     std::ofstream out{options.record_meta_path};
     if (!out) {
         log_line("ERROR", "IPC", "cannot open metadata file: %s", options.record_meta_path.c_str());
-        return;
+        return false;
     }
 
     const auto error = format_error(stats.last_error);
@@ -282,6 +295,7 @@ void write_run_metadata(
     out << "  },\n";
     out << "  \"last_error\": \"" << json_escape(error) << "\"\n";
     out << "}\n";
+    return static_cast<bool>(out);
 }
 
 std::array<std::byte, 62> make_token_payload(std::uint64_t token) {
@@ -444,6 +458,9 @@ int main(int argc, char** argv) {
     }
 
     const std::int64_t start = core::now_ns();
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    std::signal(SIGPIPE, SIG_IGN);
     const auto duration_ns = static_cast<std::int64_t>(options.duration_s * 1e9);
     const std::int64_t down_period_ns =
         options.down_hz == 0 ? 0 : 1'000'000'000 / static_cast<std::int64_t>(options.down_hz);
@@ -493,14 +510,16 @@ int main(int argc, char** argv) {
     std::unordered_map<std::uint64_t, std::int64_t> rtt_sent;
     auto last_state = client.state();
     auto last_alive = client.stats().rmcs_alive;
+    int exit_code = 0;
 
-    while (now - start < duration_ns) {
+    while (g_stop == 0 && now - start < duration_ns) {
         client.poll(now);
         const auto stats = client.stats();
 
         if (stats.state == ipc::IpClient::State::Fatal) {
             log_line("ERROR", "IPC", "fatal reason=%s", format_error(stats.last_error).c_str());
-            return 2;
+            exit_code = 2;
+            break;
         }
 
         if (stats.state != last_state) {
@@ -610,10 +629,8 @@ int main(int argc, char** argv) {
         if (wait_ns < 0) {
             wait_ns = 0;
         }
-        auto wait_ms = static_cast<int>(wait_ns / 1'000'000);
-        if (wait_ms > 10) {
-            wait_ms = 10;
-        }
+        const int wait_ms =
+            static_cast<int>(std::min<std::int64_t>((wait_ns + 999'999) / 1'000'000, 10));
 
         const int fd = client.fd();
         if (fd >= 0) {
@@ -652,14 +669,19 @@ int main(int argc, char** argv) {
 
     if (record_csv.is_open()) {
         record_csv.flush();
+        if (!record_csv) {
+            exit_code = exit_code == 0 ? 3 : exit_code;
+        }
         record_csv.close();
     }
     if (!options.record_meta_path.empty()) {
         const auto latency = summarize_latency(up_latency);
         const std::string protocol{client.protocol_rev()};
-        write_run_metadata(
-            options, run_id, started_utc, start, stats, latency, record_samples, warmup_samples,
-            protocol);
+        if (!write_run_metadata(
+                options, run_id, started_utc, start, stats, latency, record_samples, warmup_samples,
+                protocol)) {
+            exit_code = exit_code == 0 ? 3 : exit_code;
+        }
     }
-    return 0;
+    return exit_code;
 }

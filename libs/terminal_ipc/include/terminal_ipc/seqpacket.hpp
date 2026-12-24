@@ -21,9 +21,9 @@
 namespace terminal::link {
 
 struct PeerCred {
-    pid_t pid = 0;
-    uid_t uid = 0;
-    gid_t gid = 0;
+    pid_t pid = -1;
+    uid_t uid = static_cast<uid_t>(-1);
+    gid_t gid = static_cast<gid_t>(-1);
 };
 
 struct SocketOptions {
@@ -45,6 +45,9 @@ inline Error io_error(ErrorCode fallback, std::string_view context) noexcept {
     }
     if (error == EINPROGRESS || error == EALREADY) {
         return make_error(ErrorCode::WouldBlock, context, error);
+    }
+    if (error == EPIPE || error == ECONNRESET || error == ENOTCONN || error == ESHUTDOWN) {
+        return make_error(ErrorCode::Closed, context, error);
     }
     return make_error(fallback, context, error);
 }
@@ -73,7 +76,7 @@ class UnixAddress {
 public:
     static Result<UnixAddress> path(std::string_view path) {
         if (path.empty() || path.find('\0') != std::string_view::npos
-            || path.size() + 1 > sizeof(sockaddr_un::sun_path)) {
+            || path.size() >= sizeof(sockaddr_un::sun_path)) {
             return tl::make_unexpected(make_error(ErrorCode::InvalidArgument, "bad socket path"));
         }
         UnixAddress address;
@@ -87,7 +90,7 @@ public:
 
     static Result<UnixAddress> abstract(std::string_view name) {
         if (name.empty() || name.find('\0') != std::string_view::npos
-            || name.size() + 1 > sizeof(sockaddr_un::sun_path)) {
+            || name.size() >= sizeof(sockaddr_un::sun_path)) {
             return tl::make_unexpected(
                 make_error(ErrorCode::InvalidArgument, "bad abstract socket name"));
         }
@@ -134,7 +137,11 @@ public:
         if (auto result = detail::apply_socket_options(fd.get(), options); !result) {
             return tl::make_unexpected(result.error());
         }
-        if (::connect(fd.get(), address.addr(), address.size()) < 0) {
+        int connect_rc = 0;
+        do {
+            connect_rc = ::connect(fd.get(), address.addr(), address.size());
+        } while (connect_rc < 0 && errno == EINTR);
+        if (connect_rc < 0) {
             return tl::make_unexpected(detail::io_error(ErrorCode::Io, "connect"));
         }
         return Socket{std::move(fd)};
@@ -175,19 +182,27 @@ public:
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
 
-        const ssize_t length = ::recvmsg(fd_.get(), &msg, MSG_TRUNC);
+        ssize_t length = 0;
+        do {
+            msg.msg_flags = 0;
+            length = ::recvmsg(fd_.get(), &msg, MSG_TRUNC);
+        } while (length < 0 && errno == EINTR);
         if (length < 0) {
             return tl::make_unexpected(detail::io_error(ErrorCode::Io, "recvmsg"));
         }
-        if (length == 0) {
+        if (length == 0 && (msg.msg_flags & MSG_EOR) == 0) {
             return tl::make_unexpected(make_error(ErrorCode::Closed, "peer closed"));
         }
         const auto real = static_cast<std::size_t>(length);
-        return RecvResult{real, real > buffer.size()};
+        const bool truncated = ((msg.msg_flags & MSG_TRUNC) != 0) || (real > buffer.size());
+        return RecvResult{real, truncated};
     }
 
     Result<void> send(std::span<const std::byte> data) {
-        const ssize_t written = ::send(fd_.get(), data.data(), data.size(), MSG_NOSIGNAL);
+        ssize_t written = 0;
+        do {
+            written = ::send(fd_.get(), data.data(), data.size(), MSG_NOSIGNAL);
+        } while (written < 0 && errno == EINTR);
         if (written < 0) {
             return tl::make_unexpected(detail::io_error(ErrorCode::Io, "send"));
         }
@@ -199,9 +214,15 @@ public:
 
     Result<PeerCred> peer_cred() const {
         ucred cred{};
+        cred.pid = -1;
+        cred.uid = static_cast<uid_t>(-1);
+        cred.gid = static_cast<gid_t>(-1);
         socklen_t length = sizeof cred;
         if (::getsockopt(fd_.get(), SOL_SOCKET, SO_PEERCRED, &cred, &length) < 0) {
             return tl::make_unexpected(detail::io_error(ErrorCode::Io, "getsockopt SO_PEERCRED"));
+        }
+        if (length != sizeof cred || cred.pid <= 0 || cred.uid == static_cast<uid_t>(-1)) {
+            return tl::make_unexpected(make_error(ErrorCode::Io, "invalid SO_PEERCRED"));
         }
         return PeerCred{cred.pid, cred.uid, cred.gid};
     }
@@ -249,7 +270,10 @@ public:
     void close() noexcept { fd_.reset(); }
 
     Result<Socket> accept(const SocketOptions& options = {}) const {
-        const int fd = ::accept4(fd_.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        int fd = -1;
+        do {
+            fd = ::accept4(fd_.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        } while (fd < 0 && errno == EINTR);
         if (fd < 0) {
             return tl::make_unexpected(detail::io_error(ErrorCode::Io, "accept4"));
         }

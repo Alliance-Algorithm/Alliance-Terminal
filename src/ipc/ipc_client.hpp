@@ -24,7 +24,11 @@
 
 namespace terminal::ipc {
 
-inline constexpr std::size_t kMaxPayloadBytes = 512;
+// 为控制链路 protobuf 包头（channel + timestamp + payload tag/len）预留 32 B 余量，
+// 确保任意 <= kMaxPayloadBytes 的业务载荷均可在 kControlMaxBodyBytes (512 B) 内完整编码。
+inline constexpr std::size_t kControlEnvelopeHeadroomBytes = 32;
+inline constexpr std::size_t kMaxPayloadBytes =
+    link::kControlMaxBodyBytes - kControlEnvelopeHeadroomBytes;
 inline constexpr std::size_t kDownQueueCapacity = 4;
 
 using ConnectFn = std::function<link::Result<link::Socket>()>;
@@ -158,6 +162,8 @@ private:
     void send_downlink(std::int64_t now_ns);
     void drop_session(std::int64_t now_ns, link::Error error);
     void fatal(link::Error error);
+    void accumulate_session_counters() noexcept;
+    void reset_peer_state() noexcept;
     void clear_down_queue();
     [[nodiscard]] std::int64_t next_backoff_ns();
     [[nodiscard]] std::uint64_t rng_next() noexcept;
@@ -169,11 +175,11 @@ private:
     std::optional<link::UnixAddress> address_;
     std::optional<link::Session> session_;
 
-    std::array<std::byte, link::kHeaderBytes + kMaxPayloadBytes> rx_buffer_{};
+    std::array<std::byte, link::kHeaderBytes + link::kControlMaxBodyBytes> rx_buffer_{};
     std::array<std::byte, link::kHeaderBytes + 256> hello_frame_{};
     std::size_t hello_frame_size_{0};
     bool hello_pending_{false};
-    std::array<std::byte, link::kHeaderBytes + kMaxPayloadBytes> tx_frame_{};
+    std::array<std::byte, link::kHeaderBytes + link::kControlMaxBodyBytes> tx_frame_{};
 
     std::int64_t handshake_deadline_ns_{0};
     std::int64_t active_since_ns_{0};
@@ -188,6 +194,8 @@ private:
     std::uint32_t last_health_load_pct_{0};
 
     Stats stats_{};
+    std::uint64_t total_rx_gaps_{0};
+    std::uint64_t total_rx_anomalies_{0};
     core::LatestValueRegister<UpFrame> up_slot_;
 
     mutable std::mutex down_mutex_;
@@ -214,7 +222,7 @@ inline IpClient::IpClient(Config config)
         config_.max_body_bytes = static_cast<std::uint32_t>(link::kControlMaxBodyBytes);
     }
     config_.max_body_bytes = std::min<std::uint32_t>(
-        config_.max_body_bytes, static_cast<std::uint32_t>(kMaxPayloadBytes));
+        config_.max_body_bytes, static_cast<std::uint32_t>(link::kControlMaxBodyBytes));
     if (config_.down_hz > 1000) {
         config_.down_hz = 1000;
     }
@@ -239,7 +247,7 @@ inline IpClient::IpClient(Config config)
     if (!config_.connect) {
         auto address = link::UnixAddress::path(config_.socket_path);
         if (!address) {
-            state_.store(State::Fatal);
+            state_.store(State::Fatal, std::memory_order_release);
             stats_.state = State::Fatal;
             stats_.last_error = address.error();
             return;
@@ -254,18 +262,19 @@ inline core::Result<void> IpClient::reconfigure(std::string socket_path, std::in
         return tl::make_unexpected(address.error());
     }
     if (socket_path == config_.socket_path
-        && state_.load(std::memory_order_relaxed) != State::Fatal) {
+        && state_.load(std::memory_order_acquire) != State::Fatal) {
         return {};
     }
 
     if (session_) {
+        accumulate_session_counters();
         session_->close();
         session_.reset();
         stats_.disconnects++;
     }
     config_.socket_path = std::move(socket_path);
     address_.emplace(*address);
-    state_.store(State::Disconnected);
+    state_.store(State::Disconnected, std::memory_order_release);
     stats_.state = State::Disconnected;
     stats_.last_error = link::Error{};
     stats_.reconfigures++;
@@ -274,10 +283,7 @@ inline core::Result<void> IpClient::reconfigure(std::string socket_path, std::in
     hello_pending_ = false;
     last_health_ns_ = 0;
     active_since_ns_ = 0;
-    protocol_rev_.clear();
-    peer_proto_version_ = 0;
-    peer_capabilities_ = 0;
-    peer_uid_ = -1;
+    reset_peer_state();
     up_slot_.clear();
     clear_down_queue();
     backoff_ns_ = config_.backoff_min_ns;
@@ -384,7 +390,7 @@ inline void IpClient::attempt_connect(std::int64_t now_ns) {
     last_health_ns_ = 0;
     active_since_ns_ = 0;
     handshake_deadline_ns_ = now_ns + config_.handshake_timeout_ns;
-    state_.store(State::Handshaking);
+    state_.store(State::Handshaking, std::memory_order_release);
     stats_.state = State::Handshaking;
 
     std::array<std::byte, 256> body{};
@@ -435,8 +441,8 @@ inline void IpClient::drain_recv(std::int64_t now_ns) {
             drop_session(now_ns, frame.error());
             return;
         }
-        stats_.rx_gaps = session_->stats().rx_gaps;
-        stats_.rx_anomalies = session_->stats().rx_anomalies;
+        stats_.rx_gaps = total_rx_gaps_ + session_->stats().rx_gaps;
+        stats_.rx_anomalies = total_rx_anomalies_ + session_->stats().rx_anomalies;
         handle_frame(*frame, now_ns);
     }
 }
@@ -465,6 +471,7 @@ inline void IpClient::handle_frame(const link::FrameView& frame, std::int64_t no
 inline void IpClient::handle_hello_ack(std::span<const std::byte> body, std::int64_t now_ns) {
     auto ack = link::decode_hello_ack(body);
     if (!ack) {
+        stats_.handshake_failures++;
         drop_session(now_ns, ack.error());
         return;
     }
@@ -485,7 +492,7 @@ inline void IpClient::handle_hello_ack(std::span<const std::byte> body, std::int
     }
 
     session_->activate();
-    state_.store(State::Active);
+    state_.store(State::Active, std::memory_order_release);
     stats_.state = State::Active;
     stats_.handshakes++;
     hello_pending_ = false;
@@ -585,14 +592,12 @@ inline void IpClient::send_downlink(std::int64_t now_ns) {
         down_head_ = (down_head_ + 1) % kDownQueueCapacity;
         --down_count_;
     }
-    next_down_ns_ = now_ns + down_period_ns();
-
     link::DownData down{};
     down.channel = link::kChannelCustomByteBlock;
     down.t_recv_ns = frame.t_recv_ns;
     down.payload = std::span<const std::byte>{frame.payload.data(), frame.size};
 
-    std::array<std::byte, kMaxPayloadBytes> body{};
+    std::array<std::byte, link::kControlMaxBodyBytes> body{};
     auto body_size = link::encode_down_data(down, body);
     if (!body_size) {
         stats_.tx_down_rejected++;
@@ -609,6 +614,7 @@ inline void IpClient::send_downlink(std::int64_t now_ns) {
         }
         return;
     }
+    next_down_ns_ = now_ns + down_period_ns();
     auto sent = session_->send_prepared(std::span<const std::byte>{tx_frame_.data(), *prepared});
     if (!sent) {
         if (sent.error().code == link::ErrorCode::WouldBlock) {
@@ -622,13 +628,17 @@ inline void IpClient::send_downlink(std::int64_t now_ns) {
 }
 
 inline bool IpClient::queue_down(std::span<const std::byte> payload, std::int64_t t_recv_ns) {
-    if (state_.load(std::memory_order_relaxed) != State::Active || config_.down_hz == 0
+    if (state_.load(std::memory_order_acquire) != State::Active || config_.down_hz == 0
         || payload.size() > kMaxPayloadBytes) {
         down_rejected_atomic_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 
     std::lock_guard lock{down_mutex_};
+    if (state_.load(std::memory_order_acquire) != State::Active) {
+        down_rejected_atomic_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     if (down_count_ == kDownQueueCapacity) {
         down_head_ = (down_head_ + 1) % kDownQueueCapacity;
         --down_count_;
@@ -646,7 +656,7 @@ inline bool IpClient::queue_down(std::span<const std::byte> payload, std::int64_
 inline bool IpClient::try_take_up(UpFrame& out) { return up_slot_.try_take(out); }
 
 inline IpClient::State IpClient::state() const noexcept {
-    return state_.load(std::memory_order_relaxed);
+    return state_.load(std::memory_order_acquire);
 }
 
 inline bool IpClient::rmcs_alive() const noexcept { return rmcs_alive_; }
@@ -655,8 +665,8 @@ inline int IpClient::fd() const noexcept { return session_ ? session_->fd() : -1
 
 inline std::int64_t IpClient::next_wakeup_ns() const {
     const auto now = now_fn_();
-    if (state_.load(std::memory_order_relaxed) == State::Fatal) {
-        return now;
+    if (state_.load(std::memory_order_acquire) == State::Fatal) {
+        return now + 1'000'000'000;
     }
     if (!session_) {
         return next_connect_ns_;
@@ -689,9 +699,11 @@ inline Stats IpClient::stats() const {
     out.tx_down_rejected += down_rejected_atomic_.load(std::memory_order_relaxed);
     out.tx_down_queue_overflow += down_queue_overflow_atomic_.load(std::memory_order_relaxed);
     out.next_connect_ns = next_connect_ns_;
+    out.rx_gaps = total_rx_gaps_;
+    out.rx_anomalies = total_rx_anomalies_;
     if (session_) {
-        out.rx_gaps = session_->stats().rx_gaps;
-        out.rx_anomalies = session_->stats().rx_anomalies;
+        out.rx_gaps += session_->stats().rx_gaps;
+        out.rx_anomalies += session_->stats().rx_anomalies;
     }
     {
         std::lock_guard lock{down_mutex_};
@@ -708,12 +720,36 @@ inline std::uint64_t IpClient::peer_capabilities() const noexcept { return peer_
 
 inline std::int32_t IpClient::peer_uid() const noexcept { return peer_uid_; }
 
+inline void IpClient::accumulate_session_counters() noexcept {
+    if (session_) {
+        total_rx_gaps_ += session_->stats().rx_gaps;
+        total_rx_anomalies_ += session_->stats().rx_anomalies;
+    }
+    stats_.rx_gaps = total_rx_gaps_;
+    stats_.rx_anomalies = total_rx_anomalies_;
+}
+
+inline void IpClient::reset_peer_state() noexcept {
+    protocol_rev_.clear();
+    peer_proto_version_ = 0;
+    peer_capabilities_ = 0;
+    peer_uid_ = -1;
+    stats_.peer_uid = -1;
+    stats_.peer_proto_version = 0;
+    stats_.peer_capabilities = 0;
+    stats_.last_up_ns = 0;
+    stats_.last_health_ns = 0;
+    stats_.last_health_state = 0;
+    stats_.last_health_load_pct = 0;
+}
+
 inline void IpClient::drop_session(std::int64_t now_ns, link::Error error) {
     if (session_) {
+        accumulate_session_counters();
         session_->close();
         session_.reset();
     }
-    state_.store(State::Disconnected);
+    state_.store(State::Disconnected, std::memory_order_release);
     stats_.state = State::Disconnected;
     stats_.disconnects++;
     stats_.last_error = error;
@@ -722,6 +758,7 @@ inline void IpClient::drop_session(std::int64_t now_ns, link::Error error) {
     hello_pending_ = false;
     last_health_ns_ = 0;
     active_since_ns_ = 0;
+    reset_peer_state();
     up_slot_.clear();
     clear_down_queue();
     next_connect_ns_ = now_ns + next_backoff_ns();
@@ -729,14 +766,16 @@ inline void IpClient::drop_session(std::int64_t now_ns, link::Error error) {
 
 inline void IpClient::fatal(link::Error error) {
     if (session_) {
+        accumulate_session_counters();
         session_->fail();
         session_.reset();
     }
-    state_.store(State::Fatal);
+    state_.store(State::Fatal, std::memory_order_release);
     stats_.state = State::Fatal;
     stats_.last_error = error;
     rmcs_alive_ = false;
     hello_pending_ = false;
+    reset_peer_state();
     up_slot_.clear();
     clear_down_queue();
 }

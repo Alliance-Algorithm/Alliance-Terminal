@@ -1,3 +1,4 @@
+find_package(Threads REQUIRED)
 find_package(eclipse-paho-mqtt-c CONFIG REQUIRED)
 
 add_executable(referee_sim main.cpp)
@@ -8,5 +9,6 @@ target_link_libraries(
     PRIVATE terminal_options
             rm_proto
             terminal_proto
+            Threads::Threads
             eclipse-paho-mqtt-c::paho-mqtt3a
 )

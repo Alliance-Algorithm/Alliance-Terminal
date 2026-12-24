@@ -25,6 +25,7 @@ namespace terminal::ui {
 
 // 前端侧展示链路客户端。非 Qt、单线程：poll() 由前端或测试事件循环驱动。
 inline constexpr std::size_t kUiClientTxQueueCapacity = 16;
+inline constexpr std::size_t kUiClientAckQueueCapacity = 32;
 
 struct UiClientConfig {
     std::string socket_path;
@@ -123,7 +124,7 @@ public:
         return server_info_.config;
     }
     [[nodiscard]] const UiClientDataChannel& data(std::uint32_t channel) const noexcept {
-        return data_[channel];
+        return channel <= kMaxChannelCount ? data_[channel] : data_[0];
     }
     [[nodiscard]] const ::terminal::ui::UiHealth& health() const noexcept { return health_; }
     [[nodiscard]] bool has_health() const noexcept { return has_health_; }
@@ -134,6 +135,15 @@ public:
     [[nodiscard]] std::uint64_t version() const noexcept { return version_; }
     [[nodiscard]] std::optional<UiCommandAck> last_command_ack() const noexcept {
         return last_command_ack_;
+    }
+    [[nodiscard]] std::size_t pending_acks() const noexcept { return ack_queue_.size(); }
+    bool try_pop_ack(UiCommandAck& out) noexcept {
+        if (ack_queue_.empty()) {
+            return false;
+        }
+        out = ack_queue_.front();
+        ack_queue_.pop_front();
+        return true;
     }
 
     // 命令仅入队，返回分配的 corr；实际发送在下一次 poll() 完成。
@@ -192,6 +202,7 @@ private:
     ::terminal::ui::UiRecordState record_{};
     bool has_record_{false};
     std::optional<UiCommandAck> last_command_ack_;
+    std::deque<UiCommandAck> ack_queue_;
     UiClientStats stats_;
     std::string last_error_;
     std::uint64_t version_{0};
@@ -235,6 +246,7 @@ inline void UiClient::clear_session_state() {
     record_ = ::terminal::ui::UiRecordState{};
     has_record_ = false;
     last_command_ack_.reset();
+    ack_queue_.clear();
     handshake_deadline_ns_ = 0;
 }
 
@@ -515,14 +527,19 @@ inline void UiClient::handle_data(std::span<const std::byte> body, std::int64_t 
 
     auto& slot = data_[channel];
     if (slot.has_data) {
-        if (message.seq() > slot.seq + 1) {
-            stats_.data_seq_gaps += message.seq() - slot.seq - 1;
-        } else if (message.seq() <= slot.seq) {
+        if (message.seq() <= slot.seq) {
             ++stats_.data_seq_anomalies;
+        } else {
+            const auto delta = message.seq() - slot.seq;
+            if (delta > 1) {
+                stats_.data_seq_gaps += delta - 1;
+            }
+            slot.seq = message.seq();
         }
+    } else {
+        slot.seq = message.seq();
     }
     slot.has_data = true;
-    slot.seq = message.seq();
     ++slot.updates;
     slot.t_recv_ns = message.t_recv_ns();
     slot.drops_since_last = message.drops_since_last();
@@ -580,7 +597,12 @@ inline void UiClient::handle_ack(std::span<const std::byte> body, std::int64_t n
         ++stats_.invalid_messages;
         return;
     }
-    last_command_ack_ = UiCommandAck{message.corr(), message.result(), now_ns};
+    const UiCommandAck ack{message.corr(), message.result(), now_ns};
+    last_command_ack_ = ack;
+    if (ack_queue_.size() >= kUiClientAckQueueCapacity) {
+        ack_queue_.pop_front();
+    }
+    ack_queue_.push_back(ack);
     ++stats_.command_acks;
     bump_version();
 }
@@ -591,7 +613,7 @@ inline core::Result<std::uint32_t> UiClient::enqueue_command(
         return tl::make_unexpected(core::make_error(core::ErrorCode::Closed, "ui not active"));
     }
 
-    const std::uint32_t corr = next_corr_++;
+    const std::uint32_t corr = next_corr_ == 0 ? 1U : next_corr_;
     ::terminal::ui::UiCmd command;
     command.set_corr(corr);
     command.set_op(static_cast<std::uint32_t>(op));
@@ -601,6 +623,10 @@ inline core::Result<std::uint32_t> UiClient::enqueue_command(
     }
     if (auto result = enqueue_message(kMsgCmd, command); !result) {
         return tl::make_unexpected(result.error());
+    }
+    next_corr_ = corr + 1;
+    if (next_corr_ == 0) {
+        next_corr_ = 1;
     }
     return corr;
 }

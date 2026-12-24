@@ -4,7 +4,7 @@
 - **日期**：2026-12-25
 - **适用链路**：
   - 控制链路（`control.sock`）：`rmcs_terminal_bridge`（Acceptor）↔ `terminal-node`（Connector）
-  - 展示链路（`ui.sock`）：`terminal-node`（Acceptor）↔ `terminal-client`（Connector）（复用 32 字节帧头，消息号独立，定义见 `proto/ui_link.proto`）
+  - 展示链路（`ui.sock`）：`terminal-node`（Acceptor）↔ `terminal-client`（Connector）（复用 32 字节帧头，消息号与能力位见 `src/uilink/ui_link.hpp`，消息体见 `proto/ui_link.proto`）
 
 ---
 
@@ -26,7 +26,7 @@
 | 0 | 2 | `magic` | 固定 ASCII `'A','T'`（`0x41 0x54`） |
 | 2 | 1 | `proto_version` | 帧头版本，固定 `2` |
 | 3 | 1 | `msg_type` | 消息类型号 |
-| 4 | 2 | `flags` | 保留位，置 `0` |
+| 4 | 2 | `flags` | 保留位：发送方置 `0`，接收方透传/忽略未知位 |
 | 6 | 2 | `body_len` | 紧随其后的消息体字节数；接收端必须严格校验 `recv_len == 32 + body_len` |
 | 8 | 8 | `session_id` | 发送方随机非零会话 ID；同一连接中变更视为协议错误 |
 | 16 | 8 | `seq` | 发送方单调递增序号（从 1 起），用于缺包 `rx_gaps` 与乱序异常检测 |

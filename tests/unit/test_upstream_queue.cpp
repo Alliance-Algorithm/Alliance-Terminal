@@ -42,6 +42,43 @@ TEST(UpstreamQueue, WhitelistRateLimitAndDisconnectClear) {
     q.set_connected(true);
     mqtt::Command cmd{};
     EXPECT_FALSE(q.try_take(cmd, 2'000'000'000));
+
+    // 空载荷与超大载荷拒绝
+    EXPECT_EQ(q.enqueue(6, {}, 2'000'000'000), mqtt::EnqueueStatus::Invalid);
+    std::array<std::byte, mqtt::kMaxCommandPayloadBytes + 1> oversize{};
+    EXPECT_EQ(q.enqueue(6, oversize, 2'000'000'000), mqtt::EnqueueStatus::Invalid);
+
+    // FIFO 出队顺序 + 每通道发送间隔
+    const std::array<std::byte, 2> p1{std::byte{0x11}, std::byte{0x22}};
+    const std::array<std::byte, 2> p2{std::byte{0x33}, std::byte{0x44}};
+    const std::array<std::byte, 2> p3{std::byte{0x55}, std::byte{0x66}};
+    EXPECT_EQ(q.enqueue(6, p1, 3'000'000'000), mqtt::EnqueueStatus::Ok);
+    EXPECT_EQ(q.enqueue(5, p2, 3'010'000'000), mqtt::EnqueueStatus::Ok);
+    EXPECT_EQ(q.enqueue(6, p3, 3'100'000'000), mqtt::EnqueueStatus::Ok);
+
+    ASSERT_TRUE(q.try_take(cmd, 3'100'000'000));
+    EXPECT_EQ(cmd.topic_id, 6U);
+    EXPECT_EQ(cmd.payload[0], std::byte{0x11});
+
+    // 同刻通道 6 刚发完受限速，通道 5 可先发
+    ASSERT_TRUE(q.try_take(cmd, 3'100'000'000));
+    EXPECT_EQ(cmd.topic_id, 5U);
+    EXPECT_EQ(cmd.payload[0], std::byte{0x33});
+
+    EXPECT_FALSE(q.try_take(cmd, 3'150'000'000));
+    ASSERT_TRUE(q.try_take(cmd, 3'200'000'000));
+    EXPECT_EQ(cmd.topic_id, 6U);
+    EXPECT_EQ(cmd.payload[0], std::byte{0x55});
+    EXPECT_EQ(q.depth(), 0U);
+    EXPECT_EQ(q.stats().sent, 3U);
+
+    // 队列满拒绝
+    mqtt::UpstreamQueue small{mqtt::UpstreamConfig{2, 100'000'000, 500'000'000}};
+    small.set_connected(true);
+    EXPECT_EQ(small.enqueue(4, p1, 4'000'000'000), mqtt::EnqueueStatus::Ok);
+    EXPECT_EQ(small.enqueue(5, p2, 4'000'000'000), mqtt::EnqueueStatus::Ok);
+    EXPECT_EQ(small.enqueue(6, p3, 4'000'000'000), mqtt::EnqueueStatus::QueueFull);
+    EXPECT_EQ(small.stats().dropped_full, 1U);
 }
 
 } // namespace

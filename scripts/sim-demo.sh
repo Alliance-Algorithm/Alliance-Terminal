@@ -51,6 +51,7 @@ done
 case "$duration" in
     '' | *[!0-9]*) echo "invalid --duration" >&2; exit 2 ;;
 esac
+duration=$((10#$duration))
 if [ "$duration" -lt 3 ]; then
     echo "--duration must be >= 3" >&2
     exit 2
@@ -58,6 +59,11 @@ fi
 case "$broker_port" in
     '' | *[!0-9]*) echo "invalid --broker-port" >&2; exit 2 ;;
 esac
+broker_port=$((10#$broker_port))
+if [ "$broker_port" -lt 1 ] || [ "$broker_port" -gt 65535 ]; then
+    echo "invalid --broker-port (1..65535)" >&2
+    exit 2
+fi
 
 resolve_build_dir() {
     if [ -n "$build_dir" ]; then
@@ -96,16 +102,12 @@ for binary in "${binaries[@]}"; do
         exit 2
     fi
 done
-commands=(mosquitto)
 if [ "$dry_run" -eq 1 ]; then
-    commands+=(mosquitto_pub)
-fi
-for command in "${commands[@]}"; do
-    if ! command -v "$command" >/dev/null 2>&1; then
-        echo "missing command: $command (run inside the dev container)" >&2
+    if ! command -v mosquitto_pub >/dev/null 2>&1; then
+        echo "missing command: mosquitto_pub (run inside the dev container)" >&2
         exit 2
     fi
-done
+fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/alliance-terminal-sim.XXXXXX")
 socket="$tmp/control.sock"
@@ -118,29 +120,40 @@ node_pid=""
 broker_started=0
 node_rc=0
 
+cleaned=0
+stop_pid() {
+    local pid=$1
+    [ -n "$pid" ] || return 0
+    kill "$pid" 2>/dev/null || return 0
+    for _ in $(seq 1 30); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.05
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+}
+
 cleanup() {
+    [ "$cleaned" -eq 0 ] || return 0
+    cleaned=1
     set +e
     for pid in "$node_pid" "$probe_pid" "$sim_pid" "$referee_pid"; do
-        if [ -n "$pid" ]; then
-            kill "$pid" 2>/dev/null
-        fi
+        stop_pid "$pid"
     done
-    if [ "$broker_started" -eq 1 ] && [ -n "$broker_pid" ]; then
-        kill "$broker_pid" 2>/dev/null
-        wait "$broker_pid" 2>/dev/null
+    if [ "$broker_started" -eq 1 ]; then
+        stop_pid "$broker_pid"
     fi
-    for pid in "$node_pid" "$probe_pid" "$sim_pid" "$referee_pid"; do
-        if [ -n "$pid" ]; then
-            wait "$pid" 2>/dev/null
-        fi
-    done
     if [ "$keep" -eq 1 ]; then
         echo "logs kept in $tmp" >&2
     else
         rm -rf "$tmp"
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 port_open() {
     (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
@@ -149,6 +162,10 @@ port_open() {
 if port_open "$broker_port"; then
     echo "reuse MQTT broker on 127.0.0.1:$broker_port"
 else
+    if ! command -v mosquitto >/dev/null 2>&1; then
+        echo "missing command: mosquitto (run inside the dev container)" >&2
+        exit 2
+    fi
     cat >"$tmp/mosquitto.conf" <<EOF
 listener $broker_port 127.0.0.1
 allow_anonymous true
@@ -174,7 +191,7 @@ sim_duration=$((duration + 1))
     >"$tmp/referee.log" 2>&1 &
 referee_pid=$!
 for _ in $(seq 1 100); do
-    if grep -q "connected broker=" "$tmp/referee.log" 2>/dev/null; then
+    if grep -q "subscribed topics=" "$tmp/referee.log" 2>/dev/null; then
         break
     fi
     if ! kill -0 "$referee_pid" 2>/dev/null; then
@@ -184,8 +201,8 @@ for _ in $(seq 1 100); do
     fi
     sleep 0.05
 done
-if ! grep -q "connected broker=" "$tmp/referee.log" 2>/dev/null; then
-    echo "referee-sim did not connect" >&2
+if ! grep -q "subscribed topics=" "$tmp/referee.log" 2>/dev/null; then
+    echo "referee-sim did not subscribe" >&2
     cat "$tmp/referee.log" >&2
     exit 2
 fi
@@ -194,6 +211,11 @@ fi
 sim_pid=$!
 for _ in $(seq 1 100); do
     [ -S "$socket" ] && break
+    if ! kill -0 "$sim_pid" 2>/dev/null; then
+        echo "rmcs-sim exited before creating $socket" >&2
+        cat "$tmp/rmcs.log" >&2
+        exit 2
+    fi
     sleep 0.05
 done
 if [ ! -S "$socket" ]; then
@@ -208,12 +230,15 @@ if [ "$dry_run" -eq 1 ]; then
     probe_pid=$!
 
     sleep 2
-    mosquitto_pub -p "$broker_port" -t CustomControl -n
-    mosquitto_pub -p "$broker_port" -t CommonCommand -q 1 -n
+    mosquitto_pub -h 127.0.0.1 -p "$broker_port" -t CustomControl -n
+    mosquitto_pub -h 127.0.0.1 -p "$broker_port" -t CommonCommand -q 1 -n
 
-    for pid in "$probe_pid" "$sim_pid" "$referee_pid"; do
-        wait "$pid" 2>/dev/null || true
-    done
+    wait "$probe_pid" || node_rc=$?
+    probe_pid=""
+    wait "$sim_pid" 2>/dev/null || true
+    sim_pid=""
+    wait "$referee_pid" 2>/dev/null || true
+    referee_pid=""
 else
     "$node_bin" --socket "$socket" --ui-socket "$ui_socket" \
         --broker "tcp://127.0.0.1:$broker_port" \
@@ -222,9 +247,10 @@ else
     node_pid=$!
     wait "$node_pid" || node_rc=$?
     node_pid=""
-    for pid in "$sim_pid" "$referee_pid"; do
-        wait "$pid" 2>/dev/null || true
-    done
+    wait "$sim_pid" 2>/dev/null || true
+    sim_pid=""
+    wait "$referee_pid" 2>/dev/null || true
+    referee_pid=""
 fi
 
 metric() {
@@ -263,6 +289,7 @@ if [ -z "$rmcs_summary" ] || [ -z "$referee_summary" ]; then
 else
     up_tx=$(metric "$rmcs_summary" up_tx)
     down_rx=$(metric "$rmcs_summary" down_rx)
+    down_bad=$(metric "$rmcs_summary" down_bad)
     handshakes=$(metric "$rmcs_summary" handshakes)
     down_tx=$(metric "$referee_summary" down_tx)
     up_rx=$(metric "$referee_summary" up_rx)
@@ -271,6 +298,10 @@ else
     min_up=$((duration * 75 * 7 / 10))
     min_down=$((duration * 50 * 5 / 10))
     min_ref=$((duration * 85 * 7 / 10))
+    min_up_rx=2
+    if [ "$dry_run" -eq 0 ]; then
+        min_up_rx=$((duration * 75 * 5 / 10))
+    fi
 
     if [ "${up_tx:-0}" -lt "$min_up" ]; then
         echo "FAIL: rmcs-sim up_tx=${up_tx:-0} < $min_up" >&2
@@ -278,6 +309,10 @@ else
     fi
     if [ "${down_rx:-0}" -lt "$min_down" ]; then
         echo "FAIL: rmcs-sim down_rx=${down_rx:-0} < $min_down" >&2
+        fail=1
+    fi
+    if [ "${down_bad:-0}" -ne 0 ]; then
+        echo "FAIL: rmcs-sim down_bad=${down_bad:-0}" >&2
         fail=1
     fi
     if [ "${handshakes:-0}" -lt 1 ]; then
@@ -288,8 +323,8 @@ else
         echo "FAIL: referee-sim down_tx=${down_tx:-0} < $min_ref" >&2
         fail=1
     fi
-    if [ "${up_rx:-0}" -lt 2 ]; then
-        echo "FAIL: referee-sim up_rx=${up_rx:-0} < 2" >&2
+    if [ "${up_rx:-0}" -lt "$min_up_rx" ]; then
+        echo "FAIL: referee-sim up_rx=${up_rx:-0} < $min_up_rx" >&2
         fail=1
     fi
     if [ "${up_bad:-0}" -ne 0 ]; then
@@ -300,6 +335,10 @@ else
     if [ "$dry_run" -eq 1 ]; then
         if ! printf '%s\n' "$probe_stop" | grep -q 'state=active'; then
             echo "FAIL: ipc-probe not active" >&2
+            fail=1
+        fi
+        if [ "$node_rc" -ne 0 ]; then
+            echo "FAIL: ipc-probe exit=$node_rc" >&2
             fail=1
         fi
     elif [ "$node_rc" -ne 0 ]; then

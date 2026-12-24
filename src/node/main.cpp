@@ -6,6 +6,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,7 +28,7 @@ namespace {
 namespace core = terminal::core;
 
 struct CliOptions {
-    std::string config_path;
+    std::optional<std::string> config_path;
     std::optional<std::string> socket_path;
     std::optional<std::string> ui_socket_path;
     std::optional<std::string> broker;
@@ -64,14 +65,14 @@ void print_usage(const char* argv0) {
         argv0);
 }
 
-bool parse_int(const char* text, int& out) {
+bool parse_int(const char* text, int& out, int min_value = -1'000'000, int max_value = 1'000'000) {
     if (text == nullptr || *text == '\0') {
         return false;
     }
     char* end = nullptr;
     errno = 0;
     const long value = std::strtol(text, &end, 10);
-    if (errno != 0 || end == text || *end != '\0' || value < -1'000'000 || value > 1'000'000) {
+    if (errno != 0 || end == text || *end != '\0' || value < min_value || value > max_value) {
         return false;
     }
     out = static_cast<int>(value);
@@ -96,10 +97,11 @@ bool parse_args(int argc, char** argv, CliOptions& options, std::string& error) 
         } else if (arg == "--version") {
             options.version = true;
         } else if (arg == "--config") {
-            if (!next_value(i, argc, argv, options.config_path)) {
+            if (!next_value(i, argc, argv, value)) {
                 error = "--config needs a value";
                 return false;
             }
+            options.config_path = value;
         } else if (arg == "--socket") {
             if (!next_value(i, argc, argv, value)) {
                 error = "--socket needs a value";
@@ -159,7 +161,7 @@ bool parse_args(int argc, char** argv, CliOptions& options, std::string& error) 
                 return false;
             }
             int uid = 0;
-            if (!parse_int(value.c_str(), uid) || uid < -1) {
+            if (!parse_int(value.c_str(), uid, -1, std::numeric_limits<int>::max())) {
                 error = "invalid --allowed-peer-uid";
                 return false;
             }
@@ -215,7 +217,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cli.version) {
-        std::printf("terminal-node %s\n", terminal::node::kNodeVersion.data());
+        std::printf(
+            "terminal-node %.*s\n", static_cast<int>(terminal::node::kNodeVersion.size()),
+            terminal::node::kNodeVersion.data());
         return 0;
     }
 
@@ -241,11 +245,16 @@ int main(int argc, char** argv) {
 
     try {
         const auto paths = core::default_paths();
+        const bool explicit_config = cli.config_path.has_value();
         const std::string config_path =
-            cli.config_path.empty() ? paths.config_file : cli.config_path;
+            explicit_config ? core::expand_home(*cli.config_path, paths.home) : paths.config_file;
+        if (explicit_config && config_path.empty()) {
+            core::log_error(core::kLogConfig, "load failed reason=empty_config_path");
+            return shutdown(2);
+        }
 
         std::string detail;
-        auto loaded = core::load_config_file(config_path, paths, &detail, cli.config_path.empty());
+        auto loaded = core::load_config_file(config_path, paths, &detail, !explicit_config);
         if (!loaded) {
             core::log_error(core::kLogConfig, "load failed path={} reason={}", config_path, detail);
             return shutdown(2);
@@ -301,7 +310,7 @@ int main(int argc, char** argv) {
         make_run_dirs(paths);
         core::log_info(
             core::kLogConfig, "config path={} source={}", config.config_file,
-            cli.config_path.empty() ? "default" : "cli");
+            explicit_config ? "cli" : "default");
 
         auto node =
             std::make_unique<terminal::node::Node>(std::move(config), cli.duration_s, paths.home);

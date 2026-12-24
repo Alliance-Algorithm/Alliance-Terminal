@@ -1,3 +1,21 @@
+# 公共头文件在生产严格告警策略（ci 含 -Werror）下完整编译（不依赖 GTest）
+add_executable(test_headers unit/test_headers.cpp)
+target_compile_features(test_headers PRIVATE cxx_std_20)
+target_link_libraries(
+    test_headers
+    PRIVATE terminal_options
+            terminal_core
+            terminal_log
+            terminal_config
+            terminal_ipc
+            terminal_ipc_client
+            terminal_mqtt
+            terminal_uilink
+            rm_proto
+            terminal_proto
+)
+add_test(NAME test_headers COMMAND test_headers)
+
 find_package(GTest QUIET)
 
 if(GTest_FOUND)
@@ -31,24 +49,6 @@ if(GTest_FOUND)
     terminal_add_unit_test(test_upstream_queue unit/test_upstream_queue.cpp)
     terminal_add_unit_test(test_ui_link unit/test_ui_link.cpp)
 
-    # 公共头文件在生产严格告警策略（ci 含 -Werror）下完整编译
-    add_executable(test_headers unit/test_headers.cpp)
-    target_compile_features(test_headers PRIVATE cxx_std_20)
-    target_link_libraries(
-        test_headers
-        PRIVATE terminal_options
-                terminal_core
-                terminal_log
-                terminal_config
-                terminal_ipc
-                terminal_ipc_client
-                terminal_mqtt
-                terminal_uilink
-                rm_proto
-                terminal_proto
-    )
-    add_test(NAME test_headers COMMAND test_headers)
-
     # 集成测试（依赖本地 mosquitto）
     add_executable(test_mqtt_client integration/test_mqtt_client.cpp)
     target_compile_features(test_mqtt_client PRIVATE cxx_std_20)
@@ -61,7 +61,13 @@ if(GTest_FOUND)
         add_executable(test_end_to_end integration/test_end_to_end.cpp)
         target_compile_features(test_end_to_end PRIVATE cxx_std_20)
         target_compile_options(test_end_to_end PRIVATE -Wall -Wextra)
-        target_link_libraries(test_end_to_end PRIVATE terminal_core GTest::gtest)
+        target_link_libraries(
+            test_end_to_end
+            PRIVATE terminal_core
+                    terminal_uilink
+                    terminal_proto
+                    GTest::gtest
+        )
         add_test(
             NAME integration_end_to_end
             COMMAND test_end_to_end

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -8,7 +9,9 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -94,9 +97,42 @@ inline bool tcp_port_open(int port) {
     return open;
 }
 
-inline bool wait_for_tcp_port(int port, int timeout_ms) {
+inline bool command_in_path(std::string_view name) {
+    const char* path_env = std::getenv("PATH");
+    if (path_env == nullptr || *path_env == '\0') {
+        return false;
+    }
+    std::string_view remaining{path_env};
+    while (!remaining.empty()) {
+        const auto colon = remaining.find(':');
+        const auto segment =
+            colon == std::string_view::npos ? remaining : remaining.substr(0, colon);
+        if (!segment.empty()) {
+            const auto candidate = std::filesystem::path{segment} / std::string{name};
+            if (::access(candidate.c_str(), X_OK) == 0) {
+                return true;
+            }
+        }
+        if (colon == std::string_view::npos) {
+            break;
+        }
+        remaining.remove_prefix(colon + 1);
+    }
+    return false;
+}
+
+inline bool mosquitto_available() { return command_in_path("mosquitto"); }
+
+inline bool wait_for_tcp_port(int port, int timeout_ms, pid_t watch_pid = -1) {
     const auto deadline = now_ns() + static_cast<std::int64_t>(timeout_ms) * 1'000'000;
     while (now_ns() < deadline) {
+        if (watch_pid > 0) {
+            int status = 0;
+            const pid_t exited = ::waitpid(watch_pid, &status, WNOHANG);
+            if (exited == watch_pid) {
+                return false;
+            }
+        }
         if (tcp_port_open(port)) {
             return true;
         }
@@ -127,30 +163,38 @@ public:
 
     bool start(
         const std::string& executable, const std::vector<std::string>& args,
-        const std::filesystem::path& log_path) {
+        const std::filesystem::path& log_path,
+        const std::vector<std::pair<std::string, std::string>>& env_overrides = {}) {
         stop();
+
+        // 在 fork() 之前完成所有内存分配，保证子进程严格 async-signal-safe。
+        std::vector<std::string> storage;
+        storage.reserve(args.size() + 1);
+        storage.push_back(executable);
+        storage.insert(storage.end(), args.begin(), args.end());
+        std::vector<char*> argv;
+        argv.reserve(storage.size() + 1);
+        for (auto& arg : storage) {
+            argv.push_back(arg.data());
+        }
+        argv.push_back(nullptr);
+        const std::string log_path_str = log_path.string();
+
         pid_ = ::fork();
         if (pid_ < 0) {
             return false;
         }
         if (pid_ == 0) {
             const int log_fd =
-                ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                ::open(log_path_str.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
             if (log_fd >= 0) {
                 (void)::dup2(log_fd, STDOUT_FILENO);
                 (void)::dup2(log_fd, STDERR_FILENO);
             }
-            std::vector<std::string> storage;
-            storage.reserve(args.size() + 1);
-            storage.push_back(executable);
-            storage.insert(storage.end(), args.begin(), args.end());
-            std::vector<char*> argv;
-            argv.reserve(storage.size() + 1);
-            for (auto& arg : storage) {
-                argv.push_back(arg.data());
+            for (const auto& [key, val] : env_overrides) {
+                (void)::setenv(key.c_str(), val.c_str(), 1);
             }
-            argv.push_back(nullptr);
-            ::execv(executable.c_str(), argv.data());
+            ::execv(storage[0].c_str(), argv.data());
             ::_exit(127);
         }
         return true;
@@ -168,8 +212,11 @@ public:
                 return true;
             }
             if (result < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
                 pid_ = -1;
-                return true;
+                return false;
             }
             wait_ms(5);
         }
@@ -200,9 +247,14 @@ inline std::string read_file(const std::filesystem::path& path) {
 class TempDir {
 public:
     TempDir() {
-        static int counter = 0;
-        path_ = std::filesystem::temp_directory_path()
-              / ("terminal-test-" + std::to_string(::getpid()) + "-" + std::to_string(counter++));
+        static std::atomic<int> counter{0};
+        auto base = std::filesystem::temp_directory_path();
+        if (base.string().size() > 48) {
+            base = std::filesystem::path{"/tmp"};
+        }
+        path_ = base
+              / ("terminal-test-" + std::to_string(::getpid()) + "-"
+                 + std::to_string(counter.fetch_add(1, std::memory_order_relaxed)));
         std::filesystem::create_directories(path_);
     }
 
@@ -233,42 +285,49 @@ public:
         if (pid_ > 0) {
             return true;
         }
-        port_ = free_tcp_port();
-        if (port_ <= 0) {
+        if (!mosquitto_available()) {
             return false;
         }
 
-        const auto config_path = dir_.path() / "mosquitto.conf";
-        const auto log_path = dir_.path() / "mosquitto.log";
-        {
-            std::ofstream config{config_path};
-            config << "listener " << port_ << " 127.0.0.1\n"
-                   << "allow_anonymous true\n"
-                   << "persistence false\n"
-                   << "log_dest stdout\n";
-        }
-
-        pid_ = ::fork();
-        if (pid_ < 0) {
-            return false;
-        }
-        if (pid_ == 0) {
-            const int log_fd =
-                ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-            if (log_fd >= 0) {
-                (void)::dup2(log_fd, STDOUT_FILENO);
-                (void)::dup2(log_fd, STDERR_FILENO);
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            port_ = free_tcp_port();
+            if (port_ <= 0) {
+                return false;
             }
-            ::execlp(
-                "mosquitto", "mosquitto", "-c", config_path.c_str(), static_cast<char*>(nullptr));
-            ::_exit(127);
-        }
 
-        if (!wait_for_tcp_port(port_, 5000)) {
+            const std::string config_path = (dir_.path() / "mosquitto.conf").string();
+            const std::string log_path = (dir_.path() / "mosquitto.log").string();
+            {
+                std::ofstream config{config_path, std::ios::trunc};
+                config << "listener " << port_ << " 127.0.0.1\n"
+                       << "allow_anonymous true\n"
+                       << "persistence false\n"
+                       << "log_dest stdout\n";
+            }
+
+            pid_ = ::fork();
+            if (pid_ < 0) {
+                return false;
+            }
+            if (pid_ == 0) {
+                const int log_fd =
+                    ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                if (log_fd >= 0) {
+                    (void)::dup2(log_fd, STDOUT_FILENO);
+                    (void)::dup2(log_fd, STDERR_FILENO);
+                }
+                ::execlp(
+                    "mosquitto", "mosquitto", "-c", config_path.c_str(),
+                    static_cast<char*>(nullptr));
+                ::_exit(127);
+            }
+
+            if (wait_for_tcp_port(port_, 5000, pid_)) {
+                return true;
+            }
             stop();
-            return false;
         }
-        return true;
+        return false;
     }
 
     void stop() {

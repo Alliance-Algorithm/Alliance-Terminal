@@ -17,20 +17,32 @@ namespace rm::proto {
 
 namespace detail {
 
-// 吃掉 topics.inc 每行末尾的逗号，不参与任何编码
+// 吃掉 topics.inc 每行末尾的逗号，并在构造公开 Payload variant 时剔除。
 struct Sentinel {};
+
+template <typename Acc, typename... Rest>
+struct DropLast;
+
+template <typename... Kept, typename Last>
+struct DropLast<std::variant<Kept...>, Last> {
+    using Type = std::variant<Kept...>;
+};
+
+template <typename... Kept, typename Head, typename Next, typename... Tail>
+struct DropLast<std::variant<Kept...>, Head, Next, Tail...>
+    : DropLast<std::variant<Kept..., Head>, Next, Tail...> {};
 
 } // namespace detail
 
 // 32 条官方消息的类型安全联合体，顺序与 topics.inc 一致（下标 = topic_id - 1）
 #define X(id, name, dir, qos, src, type) type,
-using Payload = std::variant<
+using Payload = detail::DropLast<
+    std::variant<>,
 #include "topics.inc"
-    detail::Sentinel>;
+    detail::Sentinel>::Type;
 #undef X
 
-static_assert(
-    std::variant_size_v<Payload> == kTopicCount + 1, "topics.inc 的条数与 Payload 不一致");
+static_assert(std::variant_size_v<Payload> == kTopicCount, "topics.inc 的条数与 Payload 不一致");
 
 struct Encoded {
     std::uint32_t topic_id = 0;
@@ -65,6 +77,21 @@ constexpr std::uint32_t topic_id_of() {
     { return 0U; }
 }
 
+template <typename Msg>
+inline Encoded encode_message(const Msg& msg) {
+    constexpr std::uint32_t kId = topic_id_of<Msg>();
+    static_assert(kId != 0, "Msg must be one of the 32 official rm::terminal types");
+    const auto size = msg.ByteSizeLong();
+    if (size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return Encoded{};
+    }
+    std::vector<std::uint8_t> bytes(size);
+    if (size > 0 && !msg.SerializeToArray(bytes.data(), static_cast<int>(size))) {
+        return Encoded{};
+    }
+    return Encoded{kId, std::move(bytes)};
+}
+
 } // namespace detail
 
 // 解析失败（截断、非法 wire format）返回 nullopt；未知字段按 protobuf 语义忽略
@@ -82,32 +109,18 @@ inline std::optional<Payload> decode(const TopicDef& topic, std::span<const std:
     return decode(topic.id, bytes);
 }
 
-inline Encoded encode(const Payload& payload) {
-    return std::visit(
-        [](const auto& msg) -> Encoded {
-            using Msg = std::decay_t<decltype(msg)>;
-            if constexpr (std::is_same_v<Msg, detail::Sentinel>) {
-                return Encoded{};
-            } else {
-                std::string out;
-                if (!msg.SerializeToString(&out)) {
-                    return Encoded{};
-                }
-                return Encoded{
-                    detail::topic_id_of<Msg>(),
-                    std::vector<std::uint8_t>(out.begin(), out.end()),
-                };
-            }
-        },
-        payload);
-}
-
-template <typename Msg>
-inline Encoded encode(const Msg& msg) {
-    return encode(Payload{msg});
-}
-
 template <typename Msg>
 inline constexpr std::uint32_t kTopicIdOf = detail::topic_id_of<Msg>();
+
+// 编码失败时返回 topic_id == 0。
+inline Encoded encode(const Payload& payload) {
+    return std::visit(
+        [](const auto& msg) -> Encoded { return detail::encode_message(msg); }, payload);
+}
+
+template <typename Msg>
+requires(kTopicIdOf<Msg> != 0) inline Encoded encode(const Msg& msg) {
+    return detail::encode_message(msg);
+}
 
 } // namespace rm::proto

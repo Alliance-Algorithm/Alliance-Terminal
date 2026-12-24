@@ -1,4 +1,4 @@
-find_package(Protobuf REQUIRED)
+find_package(Protobuf 3.15 REQUIRED)
 
 if(TARGET protobuf::protoc)
     set(_terminal_protoc protobuf::protoc)
@@ -31,9 +31,9 @@ foreach(_proto IN LISTS _proto_files)
 
     add_custom_command(
         OUTPUT ${_cc} ${_hh}
-        COMMAND ${_terminal_protoc}
-        ARGS --cpp_out=${_gen_dir} -I${CMAKE_CURRENT_SOURCE_DIR}
-             ${CMAKE_CURRENT_SOURCE_DIR}/${_proto}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_dir}
+        COMMAND ${_terminal_protoc} --cpp_out=${_gen_dir} -I${CMAKE_CURRENT_SOURCE_DIR}
+                ${CMAKE_CURRENT_SOURCE_DIR}/${_proto}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${_proto} ${_terminal_protoc}
         COMMENT "protoc ${_proto}"
         VERBATIM
@@ -45,5 +45,6 @@ add_library(terminal_proto STATIC ${_generated_sources})
 add_library(terminal::proto ALIAS terminal_proto)
 
 target_link_libraries(terminal_proto PUBLIC protobuf::libprotobuf)
-# 生成代码不参与本仓库的告警策略
+# 生成代码不参与本仓库的告警策略；同时导出 proto/ 根目录供 rm_proto 包含 topics.inc
 target_include_directories(terminal_proto SYSTEM PUBLIC ${_gen_dir})
+target_include_directories(terminal_proto PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

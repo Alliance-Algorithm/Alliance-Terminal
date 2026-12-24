@@ -52,16 +52,16 @@ static_assert(ids_are_contiguous(), "topic 编号必须从 1 连续递增，顺�
 } // namespace detail
 
 // 32 条 topic，按 id 升序（1 上行…32 下行）
-inline std::span<const TopicDef> topics() { return detail::kTopics; }
+inline constexpr std::span<const TopicDef> topics() noexcept { return detail::kTopics; }
 
-inline const TopicDef* find(std::uint32_t id) {
+inline constexpr const TopicDef* find(std::uint32_t id) noexcept {
     if (id == 0 || id > kTopicCount) {
         return nullptr;
     }
     return &detail::kTopics[id - 1];
 }
 
-inline const TopicDef* find(std::string_view name) {
+inline constexpr const TopicDef* find(std::string_view name) noexcept {
     for (const auto& def : detail::kTopics) {
         if (def.name == name) {
             return &def;
@@ -70,9 +70,13 @@ inline const TopicDef* find(std::string_view name) {
     return nullptr;
 }
 
-inline bool is_up(const TopicDef& def) { return def.direction == Direction::Up; }
-inline bool is_down(const TopicDef& def) { return def.direction == Direction::Down; }
-inline bool sendable_by_ui(const TopicDef& def) { return def.source == Source::Ui; }
-inline bool from_rmcs(const TopicDef& def) { return def.source == Source::Rmcs; }
+inline constexpr bool is_up(const TopicDef& def) noexcept { return def.direction == Direction::Up; }
+inline constexpr bool is_down(const TopicDef& def) noexcept {
+    return def.direction == Direction::Down;
+}
+inline constexpr bool sendable_by_ui(const TopicDef& def) noexcept {
+    return def.source == Source::Ui;
+}
+inline constexpr bool from_rmcs(const TopicDef& def) noexcept { return def.source == Source::Rmcs; }
 
 } // namespace rm::proto

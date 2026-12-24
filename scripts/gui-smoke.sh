@@ -12,8 +12,13 @@ for preset in dev ci release package; do
 done
 
 qml_bin=${QML_BIN:-}
-if [ -z "$qml_bin" ]; then
-    for candidate in qml qml6 /usr/lib/qt6/bin/qml; do
+if [ -n "$qml_bin" ]; then
+    if ! command -v "$qml_bin" >/dev/null 2>&1 && [ ! -x "$qml_bin" ]; then
+        echo "error: QML_BIN='$qml_bin' is not executable" >&2
+        exit 2
+    fi
+else
+    for candidate in qml6 /usr/lib/qt6/bin/qml /usr/lib/x86_64-linux-gnu/qt6/bin/qml /usr/lib64/qt6/bin/qml qml; do
         if command -v "$candidate" >/dev/null 2>&1; then
             qml_bin=$(command -v "$candidate")
             break

@@ -93,6 +93,7 @@ if [ "$host_rmcs" -eq 1 ]; then
         host_rmcs_dir="${host_state}/alliance-terminal/run/rmcs"
     fi
     mkdir -p "$host_rmcs_dir"
+    host_rmcs_dir=$(cd "$host_rmcs_dir" && pwd)
     container_rmcs_dir="${container_home}/.local/state/alliance-terminal/run/rmcs"
     run_args+=(--volume "${host_rmcs_dir}:${container_rmcs_dir}")
 fi

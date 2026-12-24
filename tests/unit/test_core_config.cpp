@@ -46,6 +46,8 @@ TEST(Config, ValidationAndTomlRoundTrip) {
     EXPECT_TRUE(core::valid_mqtt_broker("ssl://broker.local:8883"));
     EXPECT_FALSE(core::valid_mqtt_broker("127.0.0.1:1883"));
     EXPECT_FALSE(core::valid_mqtt_broker("tcp://"));
+    EXPECT_FALSE(core::valid_mqtt_broker("tcp://:1883"));
+    EXPECT_FALSE(core::valid_mqtt_broker("tcp:///bad"));
 
     EXPECT_TRUE(core::valid_udp_port(3334));
     EXPECT_FALSE(core::valid_udp_port(0));
@@ -106,6 +108,39 @@ TEST(Config, AtomicSaveAndRollbackSnapshot) {
     EXPECT_FALSE(std::filesystem::exists(file));
 
     std::filesystem::remove_all(dir);
+}
+
+TEST(Config, RejectsDirectoryInvalidLogLevelAndDuplicateSockets) {
+    const auto dir =
+        std::filesystem::temp_directory_path() / ("terminal-cfg-neg-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    struct Guard {
+        std::filesystem::path p;
+        ~Guard() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } guard{dir};
+
+    const core::DefaultPaths paths = core::default_paths();
+    std::string detail;
+    EXPECT_FALSE(core::load_config_file(dir.string(), paths, &detail, false).has_value());
+
+    core::NodeConfig bad_log = core::default_config(paths);
+    bad_log.log.level = "verbose";
+    EXPECT_FALSE(core::validate_config(bad_log, &detail).has_value());
+
+    core::NodeConfig dup_sock = core::default_config(paths);
+    dup_sock.ui.socket_path = dup_sock.ipc.socket_path;
+    EXPECT_FALSE(core::validate_config(dup_sock, &detail).has_value());
+
+    core::NodeConfig bad_disk = core::default_config(paths);
+    bad_disk.record.disk_warn_mib = 100;
+    bad_disk.record.disk_stop_mib = 200;
+    EXPECT_FALSE(core::validate_config(bad_disk, &detail).has_value());
+
+    bad_disk.record.disk_warn_mib = 20'000'000;
+    EXPECT_FALSE(core::validate_config(bad_disk, &detail).has_value());
 }
 
 } // namespace

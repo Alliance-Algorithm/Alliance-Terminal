@@ -688,14 +688,26 @@ private:
         return sent.has_value();
     }
 
+    enum class SendOutcome : std::uint8_t {
+        Sent,
+        WouldBlock,
+        Dropped,
+        Closed,
+    };
+
     void drain_data(std::int64_t now_ns) {
         (void)now_ns;
         std::size_t frames = 0;
         std::size_t bytes = 0;
-        for (std::uint32_t id = kFirstDownlinkChannel; id <= kLastDownlinkChannel; ++id) {
+        constexpr std::uint32_t kDownlinkCount = kLastDownlinkChannel - kFirstDownlinkChannel + 1;
+        // 按轮询游标遍历 23 路下行，避免单次预算耗尽时高编号通道长期饥饿。
+        const std::uint32_t start = next_drain_channel_;
+        for (std::uint32_t offset = 0; offset < kDownlinkCount; ++offset) {
             if (frames >= kMaxUiDataFramesPerPoll || bytes >= kMaxUiDataBytesPerPoll) {
                 break;
             }
+            const std::uint32_t id =
+                kFirstDownlinkChannel + ((start - kFirstDownlinkChannel + offset) % kDownlinkCount);
             DataFrame frame;
             {
                 std::lock_guard lock{slot_mutex_};
@@ -714,18 +726,39 @@ private:
                     std::copy_n(slot.payload.begin(), frame.size, frame.payload.begin());
                 }
             }
-            if (!send_data(id, frame)) {
-                if (!active_.has_value()) {
-                    return;
+            const auto outcome = send_data(id, frame);
+            if (outcome == SendOutcome::Closed || !active_.has_value()) {
+                return;
+            }
+            if (outcome == SendOutcome::WouldBlock) {
+                // 发送缓冲暂满：若槽位尚未被新帧覆盖则放回，避免低频状态帧永久丢失，并本轮停止继续发。
+                std::lock_guard lock{slot_mutex_};
+                auto& slot = slots_[id];
+                if (!slot.has) {
+                    slot.size = frame.size;
+                    slot.t_recv_ns = frame.t_recv_ns;
+                    slot.overwritten += frame.drops;
+                    if (frame.size > 0) {
+                        std::copy_n(frame.payload.begin(), frame.size, slot.payload.begin());
+                    }
+                    slot.has = true;
+                } else {
+                    slot.overwritten += frame.drops + 1;
+                    tx_dropped_atomic_.fetch_add(1, std::memory_order_relaxed);
                 }
-            } else {
+                next_drain_channel_ = id;
+                return;
+            }
+            if (outcome == SendOutcome::Sent) {
                 ++frames;
                 bytes += frame.size;
+                next_drain_channel_ =
+                    kFirstDownlinkChannel + ((id - kFirstDownlinkChannel + 1) % kDownlinkCount);
             }
         }
     }
 
-    bool send_data(std::uint32_t channel, const DataFrame& frame) {
+    SendOutcome send_data(std::uint32_t channel, const DataFrame& frame) {
         ::terminal::ui::UiData data;
         data.set_channel(channel);
         data.set_seq(seq_[channel] + 1);
@@ -739,7 +772,8 @@ private:
         if (size > tx_body_.size()
             || !data.SerializeToArray(tx_body_.data(), static_cast<int>(tx_body_.size()))) {
             pending_drops_[channel] += frame.drops + 1;
-            return false;
+            tx_dropped_atomic_.fetch_add(1, std::memory_order_relaxed);
+            return SendOutcome::Dropped;
         }
         auto prepared = active_->prepare(
             kMsgData, std::span<const std::byte>{tx_body_.data(), static_cast<std::size_t>(size)},
@@ -747,24 +781,23 @@ private:
         if (!prepared) {
             if (prepared.error().code == link::ErrorCode::TooLarge) {
                 pending_drops_[channel] += frame.drops + 1;
-                return false;
+                tx_dropped_atomic_.fetch_add(1, std::memory_order_relaxed);
+                return SendOutcome::Dropped;
             }
             close_active("data prepare failed");
-            return false;
+            return SendOutcome::Closed;
         }
         auto sent = active_->send_prepared(std::span<const std::byte>{tx_frame_.data(), *prepared});
         if (!sent) {
             if (sent.error().code == link::ErrorCode::WouldBlock) {
-                tx_dropped_atomic_.fetch_add(1, std::memory_order_relaxed);
-                pending_drops_[channel] += frame.drops + 1;
-                return false;
+                return SendOutcome::WouldBlock;
             }
             close_active("data send failed");
-            return false;
+            return SendOutcome::Closed;
         }
         ++seq_[channel];
         ++stats_.tx_data;
-        return true;
+        return SendOutcome::Sent;
     }
 
     void reset_stream() {
@@ -774,6 +807,7 @@ private:
         }
         seq_.fill(0);
         pending_drops_.fill(0);
+        next_drain_channel_ = kFirstDownlinkChannel;
     }
 
     void close_pending(std::string_view reason) {
@@ -829,6 +863,7 @@ private:
     std::array<Slot, kMaxChannelCount + 1> slots_{};
     std::array<std::uint64_t, kMaxChannelCount + 1> seq_{};
     std::array<std::uint64_t, kMaxChannelCount + 1> pending_drops_{};
+    std::uint32_t next_drain_channel_{kFirstDownlinkChannel};
     std::atomic<bool> stream_active_{false};
     std::atomic<std::int64_t> last_data_ns_{0};
     std::atomic<std::uint64_t> oversize_{0};

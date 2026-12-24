@@ -30,9 +30,15 @@ struct FakeBridge {
         : path{std::move(socket_path)} {
         ::unlink(path.c_str());
         auto addr = link::UnixAddress::path(path);
-        EXPECT_TRUE(addr.has_value());
+        if (!addr) {
+            ADD_FAILURE() << "bad socket path";
+            return;
+        }
         auto opened = link::Listener::open(*addr, 2);
-        EXPECT_TRUE(opened.has_value());
+        if (!opened) {
+            ADD_FAILURE() << "listener open failed";
+            return;
+        }
         listener = std::move(*opened);
     }
 
@@ -68,11 +74,43 @@ struct FakeBridge {
         std::array<std::byte, 128> body{};
         std::array<std::byte, 256> tx{};
         auto blen = link::encode_hello_ack(ack, body);
+        if (!blen) {
+            return false;
+        }
         auto flen = session->prepare(link::kMsgHelloAck, {body.data(), *blen}, tx);
-        if (!session->send_prepared({tx.data(), *flen})) {
+        if (!flen || !session->send_prepared({tx.data(), *flen})) {
             return false;
         }
         session->activate();
+        return true;
+    }
+
+    void send_health(std::uint32_t state = 0b111U, std::uint32_t load_pct = 12U) {
+        ASSERT_TRUE(session.has_value());
+        link::Health health{state, load_pct};
+        std::array<std::byte, 64> body{};
+        std::array<std::byte, 128> tx{};
+        auto blen = link::encode_health(health, body);
+        ASSERT_TRUE(blen.has_value());
+        auto flen = session->prepare(link::kMsgHealth, {body.data(), *blen}, tx);
+        ASSERT_TRUE(flen.has_value());
+        ASSERT_TRUE(session->send_prepared({tx.data(), *flen}).has_value());
+    }
+
+    bool recv_down(std::vector<std::byte>& out_payload) {
+        if (!session) {
+            return false;
+        }
+        std::array<std::byte, link::kHeaderBytes + link::kControlMaxBodyBytes> rx{};
+        auto frame = session->recv(rx);
+        if (!frame || frame->header.msg_type != link::kMsgDownData) {
+            return false;
+        }
+        auto down = link::decode_down_data(frame->body);
+        if (!down || down->channel != link::kChannelCustomByteBlock) {
+            return false;
+        }
+        out_payload.assign(down->payload.begin(), down->payload.end());
         return true;
     }
 
@@ -94,6 +132,13 @@ TEST(IpClient, HandshakeUpDownHealthAndHotReconfigure) {
     const auto dir = std::filesystem::temp_directory_path()
                    / ("terminal-ipc-test-" + std::to_string(::getpid()));
     std::filesystem::create_directories(dir);
+    struct Guard {
+        std::filesystem::path p;
+        ~Guard() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } guard{dir};
     const std::string sock1 = (dir / "bridge1.sock").string();
     const std::string sock2 = (dir / "bridge2.sock").string();
 
@@ -104,6 +149,7 @@ TEST(IpClient, HandshakeUpDownHealthAndHotReconfigure) {
     cfg.socket_path = sock1;
     cfg.now_ns = &fake_now;
     cfg.backoff_jitter_permille = 0;
+    cfg.health_timeout_ns = 1'000'000'000;
     ipc::IpClient client{cfg};
 
     client.poll(g_now_ns);
@@ -112,6 +158,27 @@ TEST(IpClient, HandshakeUpDownHealthAndHotReconfigure) {
 
     client.poll(g_now_ns);
     ASSERT_EQ(client.state(), ipc::IpClient::State::Active);
+
+    // Health 与超时检测
+    b1.send_health(0b111U, 25U);
+    client.poll(g_now_ns);
+    EXPECT_TRUE(client.rmcs_alive());
+    EXPECT_EQ(client.stats().last_health_load_pct, 25U);
+
+    // 最大合法载荷（kMaxPayloadBytes = 480 B）下行编码与发送必须成功；超限（481 B）应拒绝
+    std::vector<std::byte> max_down(ipc::kMaxPayloadBytes, std::byte{0x5A});
+    std::vector<std::byte> too_big(ipc::kMaxPayloadBytes + 1, std::byte{0x5A});
+    EXPECT_FALSE(client.queue_down(too_big, g_now_ns));
+    EXPECT_TRUE(client.queue_down(max_down, g_now_ns));
+    client.poll(g_now_ns);
+    std::vector<std::byte> received_down;
+    ASSERT_TRUE(b1.recv_down(received_down));
+    EXPECT_EQ(received_down, max_down);
+
+    g_now_ns += 1'500'000'000;
+    client.poll(g_now_ns);
+    EXPECT_FALSE(client.rmcs_alive());
+    EXPECT_EQ(client.stats().health_timeouts, 1U);
 
     const std::array<std::byte, 3> p1{std::byte{0x0A}, std::byte{0x01}, std::byte{0x11}};
     b1.send_up(p1);
@@ -144,7 +211,16 @@ TEST(IpClient, HandshakeUpDownHealthAndHotReconfigure) {
     EXPECT_EQ(client.state(), ipc::IpClient::State::Active);
     EXPECT_EQ(client.socket_path(), sock2);
 
-    std::filesystem::remove_all(dir);
+    // 协议版本不匹配进入 Fatal，且 next_wakeup_ns() 不忙等（> now）
+    const std::string sock_bad = (dir / "bad.sock").string();
+    FakeBridge bad{sock_bad};
+    bad.ack_version = 1;
+    ASSERT_TRUE(client.reconfigure(sock_bad, g_now_ns).has_value());
+    client.poll(g_now_ns);
+    ASSERT_TRUE(bad.accept_and_handshake());
+    client.poll(g_now_ns);
+    EXPECT_EQ(client.state(), ipc::IpClient::State::Fatal);
+    EXPECT_GT(client.next_wakeup_ns(), g_now_ns);
 }
 
 } // namespace

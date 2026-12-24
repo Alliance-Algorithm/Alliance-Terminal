@@ -122,24 +122,23 @@ private:
     std::vector<mqtt::Subscription> subscriptions_;
     VideoPortCallback video_port_cb_;
 
-    // 声明顺序决定析构顺序：mqtt_ 必须最先析构，避免回调触碰已销毁的 record_sink_/ipc_/ui_。
     core::NullRecordSink default_record_sink_;
     core::RecordSink* record_sink_{&default_record_sink_};
     ipc::IpClient ipc_;
     ui::UiServer ui_;
     mqtt::UpstreamQueue upstream_;
-    mqtt::MqttClient mqtt_;
 
     int duration_s_{0};
     int epoll_fd_{-1};
     int signalfd_{-1};
     int ipc_fd_{-1};
     bool stop_{false};
-    bool last_ipc_active_{false};
+    ipc::IpClient::State last_ipc_state_{ipc::IpClient::State::Disconnected};
     bool last_mqtt_connected_{false};
     core::RecordState last_record_state_{core::RecordState::Inactive};
     core::RecordErrorCode last_record_error_{core::RecordErrorCode::None};
     bool last_disk_warning_{false};
+    std::string last_session_dir_;
     std::int64_t last_summary_ns_{0};
     std::int64_t next_health_ns_{0};
     std::int64_t max_publish_block_ns_{0};
@@ -154,6 +153,10 @@ private:
     std::atomic<std::uint64_t> down_messages_{0};
     std::atomic<std::uint64_t> ui_commands_sent_{0};
     std::atomic<std::uint64_t> ui_command_failures_{0};
+
+    // 声明顺序决定析构顺序：mqtt_ 必须位于最后一个成员以最先析构，
+    // 防止 Paho 回调线程触碰已销毁的 down_messages_/record_sink_/ipc_/ui_。
+    mqtt::MqttClient mqtt_;
 };
 
 inline Node::Node(
@@ -169,8 +172,8 @@ inline Node::Node(
     , ipc_{make_ipc_config(config_)}
     , ui_{make_ui_config(config_)}
     , upstream_{}
-    , mqtt_{make_mqtt_config(config_), topic_names_, subscriptions_, *this}
-    , duration_s_{duration_s} {
+    , duration_s_{duration_s}
+    , mqtt_{make_mqtt_config(config_), topic_names_, subscriptions_, *this} {
     ui_.set_command_sink(this);
 }
 
@@ -326,8 +329,8 @@ inline std::uint32_t Node::latency_percentile_us(double percentile) const {
     std::copy_n(latency_us_.begin(), latency_count_, sorted.begin());
     const auto middle = sorted.begin() + static_cast<std::ptrdiff_t>(latency_count_);
     std::sort(sorted.begin(), middle);
-    const auto index = static_cast<std::size_t>(
-        std::min<double>(percentile, 1.0) * static_cast<double>(latency_count_ - 1));
+    const auto clamped = std::clamp(percentile, 0.0, 1.0);
+    const auto index = static_cast<std::size_t>(clamped * static_cast<double>(latency_count_ - 1));
     return sorted[index];
 }
 
@@ -347,32 +350,43 @@ inline void Node::handle_states(std::int64_t now_ns) {
         last_mqtt_connected_ = mqtt_connected;
     }
 
-    const bool ipc_active = ipc_.state() == ipc::IpClient::State::Active;
-    if (ipc_active != last_ipc_active_) {
-        if (ipc_active) {
+    const auto ipc_state = ipc_.state();
+    if (ipc_state != last_ipc_state_) {
+        const bool was_active = last_ipc_state_ == ipc::IpClient::State::Active;
+        const bool now_active = ipc_state == ipc::IpClient::State::Active;
+        if (now_active) {
             log_info(
                 kLogUds, "active peer_uid={} protocol={}", ipc_.peer_uid(), ipc_.protocol_rev());
             if (!ipc_.protocol_rev().empty()) {
                 ui_.set_protocol_rev(ipc_.protocol_rev());
             }
             record_sink_->on_marker(core::RecordMarker::IpcConnected, now_ns);
-        } else {
+        } else if (ipc_state == ipc::IpClient::State::Fatal) {
+            const auto err = ipc_.stats().last_error;
+            log_error(
+                kLogUds, "fatal reason={} context={}", core::error_code_name(err.code),
+                err.context);
+            if (was_active) {
+                record_sink_->on_marker(core::RecordMarker::IpcDisconnected, now_ns);
+            }
+        } else if (was_active) {
             log_warn(
                 kLogUds, "disconnected reason={}",
                 core::error_code_name(ipc_.stats().last_error.code));
             record_sink_->on_marker(core::RecordMarker::IpcDisconnected, now_ns);
         }
-        last_ipc_active_ = ipc_active;
+        last_ipc_state_ = ipc_state;
     }
 
     const auto snapshot = record_sink_->snapshot();
-    const bool record_changed = snapshot.state != last_record_state_
-                             || snapshot.error_code != last_record_error_
-                             || snapshot.disk_warning != last_disk_warning_;
+    const bool record_changed =
+        snapshot.state != last_record_state_ || snapshot.error_code != last_record_error_
+        || snapshot.disk_warning != last_disk_warning_ || snapshot.session_dir != last_session_dir_;
     if (record_changed) {
         last_record_state_ = snapshot.state;
         last_record_error_ = snapshot.error_code;
         last_disk_warning_ = snapshot.disk_warning;
+        last_session_dir_ = snapshot.session_dir;
         update_ui_record_state(snapshot);
     }
 }
@@ -573,8 +587,8 @@ inline ui::CommandReply Node::on_update_config(const ui::ConfigPatch& patch, std
             log_error(
                 kLogUds, "ipc reconfigure failed path={} reason={}", next.ipc.socket_path,
                 core::error_code_name(result.error().code));
-            if (video_port_changed && video_port_cb_) {
-                (void)video_port_cb_(config_.video.udp_port);
+            if (video_port_changed && video_port_cb_ && !video_port_cb_(config_.video.udp_port)) {
+                log_error(kLogVideo, "video port rollback failed port={}", config_.video.udp_port);
             }
             rollback_file();
             return ui::reply(ui::CommandResult::Internal);
@@ -583,24 +597,28 @@ inline ui::CommandReply Node::on_update_config(const ui::ConfigPatch& patch, std
     }
 
     if (mqtt_changed) {
-        upstream_.set_connected(false);
         if (auto result = mqtt_.reconfigure(next.mqtt.broker, next.mqtt.client_id, now_ns);
             !result) {
             log_error(
                 kLogMqtt, "mqtt reconfigure failed reason={}",
                 core::error_code_name(result.error().code));
             if (ipc_changed) {
-                (void)ipc_.reconfigure(config_.ipc.socket_path, now_ns);
+                if (auto rb = ipc_.reconfigure(config_.ipc.socket_path, now_ns); !rb) {
+                    log_error(
+                        kLogUds, "ipc rollback failed path={} reason={}", config_.ipc.socket_path,
+                        core::error_code_name(rb.error().code));
+                }
                 sync_ipc_fd();
             }
-            if (video_port_changed && video_port_cb_) {
-                (void)video_port_cb_(config_.video.udp_port);
+            if (video_port_changed && video_port_cb_ && !video_port_cb_(config_.video.udp_port)) {
+                log_error(kLogVideo, "video port rollback failed port={}", config_.video.udp_port);
             }
             rollback_file();
             return ui::reply(
                 result.error().code == core::ErrorCode::WouldBlock ? ui::CommandResult::Busy
                                                                    : ui::CommandResult::Internal);
         }
+        upstream_.set_connected(false);
     }
 
     config_ = std::move(next);
@@ -639,8 +657,9 @@ inline void Node::sync_ipc_fd() {
         event.data.fd = fd;
         if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &event) != 0) {
             log_warn(kLogIpc, "epoll add failed errno={}", errno);
+        } else {
+            ipc_fd_ = fd;
         }
-        ipc_fd_ = fd;
     }
 }
 
@@ -717,18 +736,18 @@ inline int Node::run() {
                                ? start_ns + static_cast<std::int64_t>(duration_s_) * 1'000'000'000
                                : std::numeric_limits<std::int64_t>::max();
     last_summary_ns_ = start_ns;
-    last_ipc_active_ = ipc_.state() == ipc::IpClient::State::Active;
+    last_ipc_state_ = ipc_.state();
     last_mqtt_connected_ = mqtt_.connected();
     int exit_code = 0;
 
     while (!stop_) {
         const auto now_ns = core::now_ns();
         ipc_.poll(now_ns);
+        sync_ipc_fd();
         mqtt_.poll(now_ns);
         // 显式优先级：RMCS 上行 → UI 7 路指令 → UI 下行展示与健康度。
         handle_ipc_ups();
         handle_upstream(now_ns);
-        sync_ipc_fd();
         handle_states(now_ns);
         ui_.poll(now_ns);
         update_ui_health(now_ns, false);

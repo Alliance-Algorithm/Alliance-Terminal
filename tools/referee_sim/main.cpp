@@ -431,10 +431,43 @@ public:
                 ++self->stats_.reconnects;
             }
         }
+        if (first) {
+            std::int64_t expected = 0;
+            self->first_connect_ns_.compare_exchange_strong(
+                expected, now_ns(), std::memory_order_acq_rel);
+        }
         log_line(
             "INFO", "MQTT", "connected broker=%s%s", self->options_.broker.c_str(),
             first ? "" : " (reconnect)");
         self->subscribe();
+    }
+
+    static void on_subscribe_success(void* context, MQTTAsync_successData* response) {
+        auto* self = static_cast<RefereeSim*>(context);
+        (void)response;
+        self->subscribed_.store(true, std::memory_order_release);
+        log_line("INFO", "MQTT", "subscribed topics=%zu", self->up_names_.size());
+    }
+
+    static void on_subscribe_failure(void* context, MQTTAsync_failureData* response) {
+        auto* self = static_cast<RefereeSim*>(context);
+        self->subscribed_.store(false, std::memory_order_release);
+        log_line(
+            "ERROR", "MQTT", "subscribe ack failed code=%d message=%s",
+            response == nullptr ? 0 : response->code,
+            response == nullptr || response->message == nullptr ? "-" : response->message);
+    }
+
+    static void on_disconnect_done(void* context, MQTTAsync_successData* response) {
+        auto* self = static_cast<RefereeSim*>(context);
+        (void)response;
+        self->disconnect_done_.store(true, std::memory_order_release);
+    }
+
+    static void on_disconnect_failure(void* context, MQTTAsync_failureData* response) {
+        auto* self = static_cast<RefereeSim*>(context);
+        (void)response;
+        self->disconnect_done_.store(true, std::memory_order_release);
     }
 
     static void on_connect_failure(void* context, MQTTAsync_failureData* response) {
@@ -458,6 +491,7 @@ public:
     static void on_connection_lost(void* context, char* cause) {
         auto* self = static_cast<RefereeSim*>(context);
         self->connected_ = false;
+        self->subscribed_.store(false, std::memory_order_release);
         log_line("WARN", "MQTT", "connection lost cause=%s", cause == nullptr ? "-" : cause);
     }
 
@@ -467,8 +501,9 @@ public:
         return 1;
     }
 
-    int run() {
+    void run() {
         const std::int64_t start = now_ns();
+        run_start_ns_ = start;
         const std::int64_t end =
             options_.duration_s > 0.0 ? start + seconds_to_ns(options_.duration_s) : 0;
         std::int64_t next_stats =
@@ -493,13 +528,35 @@ public:
             }
 
             const std::int64_t wait_ns = compute_wait_ns(now, end, next_stats);
-            const int sleep_ms =
-                std::clamp(static_cast<int>((wait_ns + 999'999) / 1'000'000), 0, 10);
+            const std::int64_t sleep_ms =
+                std::clamp<std::int64_t>((wait_ns + 999'999) / 1'000'000, 0, 10);
             if (sleep_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
             }
         }
+        run_end_ns_ = now_ns();
+    }
 
+    void disconnect_and_wait() {
+        if (!connected_.load(std::memory_order_acquire)) {
+            return;
+        }
+        disconnect_done_.store(false, std::memory_order_release);
+        MQTTAsync_disconnectOptions disconnect_options = MQTTAsync_disconnectOptions_initializer;
+        disconnect_options.timeout = 1000;
+        disconnect_options.onSuccess = &RefereeSim::on_disconnect_done;
+        disconnect_options.onFailure = &RefereeSim::on_disconnect_failure;
+        disconnect_options.context = this;
+        if (MQTTAsync_disconnect(client_, &disconnect_options) != MQTTASYNC_SUCCESS) {
+            return;
+        }
+        const auto deadline = now_ns() + 1'200'000'000;
+        while (!disconnect_done_.load(std::memory_order_acquire) && now_ns() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
+    int finish_report() {
         print_summary();
         if (options_.check_rates) {
             return check_rates() ? 0 : 3;
@@ -549,13 +606,16 @@ private:
             topics.push_back(name.data());
             qos.push_back(1);
         }
+        MQTTAsync_responseOptions response = MQTTAsync_responseOptions_initializer;
+        response.onSuccess = &RefereeSim::on_subscribe_success;
+        response.onFailure = &RefereeSim::on_subscribe_failure;
+        response.context = this;
         const int rc = MQTTAsync_subscribeMany(
-            client_, static_cast<int>(topics.size()), topics.data(), qos.data(), nullptr);
+            client_, static_cast<int>(topics.size()), topics.data(), qos.data(), &response);
         if (rc != MQTTASYNC_SUCCESS) {
             log_line("ERROR", "MQTT", "subscribe failed rc=%d", rc);
             return false;
         }
-        log_line("INFO", "MQTT", "subscribed topics=%zu", topics.size());
         return true;
     }
 
@@ -566,7 +626,11 @@ private:
                 continue;
             }
             if (!publish_one(topic)) {
-                return;
+                if (!connected_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                topic.next_ns = now + topic.period_ns;
+                continue;
             }
             topic.next_ns += topic.period_ns;
             if (topic.next_ns <= now) {
@@ -681,7 +745,12 @@ private:
             log_line("ERROR", "MQTT", "custom_control rate: too few samples");
             return false;
         }
-        const double seconds = std::max(1.0, options_.duration_s);
+        const std::int64_t base_ns = first_connect_ns_.load(std::memory_order_acquire) != 0
+                                       ? first_connect_ns_.load(std::memory_order_acquire)
+                                       : run_start_ns_;
+        const std::int64_t elapsed_ns =
+            run_end_ns_ > base_ns ? (run_end_ns_ - base_ns) : seconds_to_ns(options_.duration_s);
+        const double seconds = std::max(0.1, static_cast<double>(elapsed_ns) / 1'000'000'000.0);
         const double hz = static_cast<double>(samples) / seconds;
         if (hz < 67.5 || hz > 82.5) {
             log_line("ERROR", "MQTT", "custom_control_hz=%.1f expected=75", hz);
@@ -762,7 +831,12 @@ private:
     std::vector<DownTopic> down_;
     std::vector<std::string> up_names_;
     std::atomic<bool> connected_{false};
+    std::atomic<bool> subscribed_{false};
     std::atomic<bool> connect_in_progress_{false};
+    std::atomic<bool> disconnect_done_{false};
+    std::atomic<std::int64_t> first_connect_ns_{0};
+    std::int64_t run_start_ns_ = 0;
+    std::int64_t run_end_ns_ = 0;
     std::int64_t last_connect_attempt_ns_ = 0;
     mutable std::mutex stats_mutex_;
     Stats stats_;
@@ -791,7 +865,8 @@ int main(int argc, char** argv) {
         } else if (arg == "--client-id") {
             options.client_id = next("--client-id");
         } else if (arg == "--duration") {
-            if (!parse_double(next("--duration"), options.duration_s) || options.duration_s < 0.0) {
+            if (!parse_double(next("--duration"), options.duration_s) || options.duration_s < 0.0
+                || options.duration_s > 86400.0) {
                 std::fprintf(stderr, "invalid --duration\n");
                 return 2;
             }
@@ -862,11 +937,8 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    const int result = sim.run();
-
-    MQTTAsync_disconnectOptions disconnect_options = MQTTAsync_disconnectOptions_initializer;
-    disconnect_options.timeout = 1000;
-    MQTTAsync_disconnect(client, &disconnect_options);
+    sim.run();
+    sim.disconnect_and_wait();
     MQTTAsync_destroy(&client);
-    return result;
+    return sim.finish_report();
 }

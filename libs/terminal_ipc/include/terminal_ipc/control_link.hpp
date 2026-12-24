@@ -23,12 +23,14 @@ inline constexpr std::uint32_t kChannelCustomControl = 2;
 inline constexpr std::uint32_t kChannelCustomByteBlock = 26;
 
 inline constexpr std::uint32_t kControlProtoVersion = 2;
-inline constexpr std::uint64_t kCapUpData = 1U << 0U;
-inline constexpr std::uint64_t kCapDownData = 1U << 1U;
-inline constexpr std::uint64_t kCapHealth = 1U << 2U;
+inline constexpr std::uint64_t kCapUpData = std::uint64_t{1} << 0U;
+inline constexpr std::uint64_t kCapDownData = std::uint64_t{1} << 1U;
+inline constexpr std::uint64_t kCapHealth = std::uint64_t{1} << 2U;
 
 // 控制链路 session 的 body 上限；含官方 envelope 的余量。
 inline constexpr std::size_t kControlMaxBodyBytes = 512;
+
+// 解码结果中的 string_view / span 均指向调用方输入缓冲，不拷贝。
 
 struct Hello {
     std::uint32_t proto_version = 0;

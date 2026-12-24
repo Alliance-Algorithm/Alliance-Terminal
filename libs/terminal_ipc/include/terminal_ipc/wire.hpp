@@ -98,12 +98,12 @@ public:
             return tl::make_unexpected(raw.error());
         }
         const std::uint64_t value = *raw;
-        const auto field = static_cast<std::uint32_t>(value >> 3U);
+        const std::uint64_t field64 = value >> 3U;
         const auto type = static_cast<std::uint8_t>(value & 0x07U);
-        if (field == 0 || field > kMaxFieldNumber || !is_valid_type(type)) {
+        if (field64 == 0 || field64 > kMaxFieldNumber || !is_valid_type(type)) {
             return tl::make_unexpected(make_error(ErrorCode::Protocol, "bad proto tag"));
         }
-        return std::pair{field, static_cast<Type>(type)};
+        return std::pair{static_cast<std::uint32_t>(field64), static_cast<Type>(type)};
     }
 
     Result<std::uint64_t> varint() {

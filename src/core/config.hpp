@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <new>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -53,10 +55,20 @@ inline bool valid_mqtt_broker(std::string_view broker) {
     const std::array<std::string_view, 4> schemes{"tcp://", "ssl://", "ws://", "wss://"};
     for (const auto scheme : schemes) {
         if (broker.starts_with(scheme)) {
-            return broker.size() > scheme.size();
+            const auto rest = broker.substr(scheme.size());
+            return !rest.empty() && rest.front() != '/' && rest.front() != ':';
         }
     }
     return false;
+}
+
+inline bool valid_log_level_name(std::string_view text) {
+    std::string lowered;
+    lowered.reserve(text.size());
+    for (const char ch : text) {
+        lowered.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return lowered == "debug" || lowered == "info" || lowered == "warn" || lowered == "error";
 }
 
 inline bool valid_udp_port(std::uint32_t port) noexcept { return port >= 1 && port <= 65535; }
@@ -266,6 +278,16 @@ inline bool in_range(std::int64_t value, std::int64_t low, std::int64_t high) {
     return value >= low && value <= high;
 }
 
+inline void fsync_parent_dir(const std::filesystem::path& file_path) noexcept {
+    const auto parent = file_path.parent_path();
+    const std::string dir_path = parent.empty() ? std::string{"."} : parent.string();
+    const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd >= 0) {
+        (void)::fsync(dir_fd);
+        ::close(dir_fd);
+    }
+}
+
 inline Result<void> write_text_file_atomic(
     std::string_view path, std::string_view content, std::string_view temp_suffix) {
     if (path.empty()) {
@@ -282,8 +304,9 @@ inline Result<void> write_text_file_atomic(
         }
     }
 
-    const std::string temp_path = file_path.string() + std::string{temp_suffix};
-    const int fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    // 使用 mkostemp 保证 O_CREAT | O_EXCL | 0600，防止符号链接覆写与并发写冲突。
+    std::string temp_path = file_path.string() + std::string{temp_suffix} + ".XXXXXX";
+    const int fd = ::mkostemp(temp_path.data(), O_CLOEXEC);
     if (fd < 0) {
         return tl::make_unexpected(make_error(ErrorCode::Io, "temp open failed", errno));
     }
@@ -313,7 +336,11 @@ inline Result<void> write_text_file_atomic(
         ::unlink(temp_path.c_str());
         return tl::make_unexpected(make_error(ErrorCode::Io, "fsync failed", saved));
     }
-    ::close(fd);
+    if (::close(fd) != 0) {
+        const int saved = errno;
+        ::unlink(temp_path.c_str());
+        return tl::make_unexpected(make_error(ErrorCode::Io, "close failed", saved));
+    }
 
     if (::rename(temp_path.c_str(), file_path.c_str()) != 0) {
         const int saved = errno;
@@ -321,12 +348,7 @@ inline Result<void> write_text_file_atomic(
         return tl::make_unexpected(make_error(ErrorCode::Io, "rename failed", saved));
     }
 
-    const std::string dir_path = parent.empty() ? std::string{"."} : parent.string();
-    const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir_fd >= 0) {
-        (void)::fsync(dir_fd);
-        ::close(dir_fd);
-    }
+    fsync_parent_dir(file_path);
     return {};
 }
 
@@ -342,7 +364,7 @@ inline Result<void> validate_config(const NodeConfig& config, std::string* error
         detail::set_error(error_detail, "ipc.socket_path invalid");
         return config_fail(ErrorCode::InvalidArgument, "config invalid");
     }
-    if (!detail::in_range(config.ipc.allowed_peer_uid, -1, 1'000'000)) {
+    if (!detail::in_range(config.ipc.allowed_peer_uid, -1, std::numeric_limits<int>::max())) {
         detail::set_error(error_detail, "ipc.allowed_peer_uid out of range");
         return config_fail(ErrorCode::InvalidArgument, "config invalid");
     }
@@ -386,8 +408,9 @@ inline Result<void> validate_config(const NodeConfig& config, std::string* error
         detail::set_error(error_detail, "video.socket_path invalid");
         return config_fail(ErrorCode::InvalidArgument, "config invalid");
     }
-    if (config.record.session_root.empty()) {
-        detail::set_error(error_detail, "record.session_root must not be empty");
+    if (config.record.session_root.empty()
+        || config.record.session_root.find('\0') != std::string::npos) {
+        detail::set_error(error_detail, "record.session_root invalid");
         return config_fail(ErrorCode::InvalidArgument, "config invalid");
     }
     if (!detail::in_range(config.record.flush_interval_ms, 10, 5000)) {
@@ -398,7 +421,8 @@ inline Result<void> validate_config(const NodeConfig& config, std::string* error
         detail::set_error(error_detail, "record.queue_capacity out of range");
         return config_fail(ErrorCode::InvalidArgument, "config invalid");
     }
-    if (config.record.disk_stop_mib == 0
+    if (config.record.disk_stop_mib == 0 || config.record.disk_stop_mib > 10'000'000
+        || config.record.disk_warn_mib > 10'000'000
         || config.record.disk_warn_mib < config.record.disk_stop_mib) {
         detail::set_error(error_detail, "record disk thresholds invalid");
         return config_fail(ErrorCode::InvalidArgument, "config invalid");
@@ -407,12 +431,22 @@ inline Result<void> validate_config(const NodeConfig& config, std::string* error
         detail::set_error(error_detail, "ui.socket_path invalid");
         return config_fail(ErrorCode::InvalidArgument, "config invalid");
     }
-    if (!detail::in_range(config.ui.allowed_peer_uid, -1, 1'000'000)) {
+    if (config.ipc.socket_path == config.ui.socket_path
+        || config.ipc.socket_path == config.video.socket_path
+        || config.ui.socket_path == config.video.socket_path) {
+        detail::set_error(error_detail, "socket paths must be distinct");
+        return config_fail(ErrorCode::InvalidArgument, "config invalid");
+    }
+    if (!detail::in_range(config.ui.allowed_peer_uid, -1, std::numeric_limits<int>::max())) {
         detail::set_error(error_detail, "ui.allowed_peer_uid out of range");
         return config_fail(ErrorCode::InvalidArgument, "config invalid");
     }
     if (!detail::in_range(config.ui.health_hz, 1, 10)) {
         detail::set_error(error_detail, "ui.health_hz out of range");
+        return config_fail(ErrorCode::InvalidArgument, "config invalid");
+    }
+    if (!valid_log_level_name(config.log.level)) {
+        detail::set_error(error_detail, "log.level invalid");
         return config_fail(ErrorCode::InvalidArgument, "config invalid");
     }
     return {};
@@ -440,7 +474,8 @@ inline Result<NodeConfig> parse_config_text(
             return config_fail(ErrorCode::InvalidArgument, "config invalid");
         }
         if (ipc_allowed_peer_uid.value) {
-            if (!detail::in_range(*ipc_allowed_peer_uid.value, -1, 1'000'000)) {
+            if (!detail::in_range(
+                    *ipc_allowed_peer_uid.value, -1, std::numeric_limits<int>::max())) {
                 detail::set_error(error_detail, "ipc.allowed_peer_uid out of range");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
@@ -655,7 +690,8 @@ inline Result<NodeConfig> parse_config_text(
             return config_fail(ErrorCode::InvalidArgument, "config invalid");
         }
         if (ui_allowed_peer_uid.value) {
-            if (!detail::in_range(*ui_allowed_peer_uid.value, -1, 1'000'000)) {
+            if (!detail::in_range(
+                    *ui_allowed_peer_uid.value, -1, std::numeric_limits<int>::max())) {
                 detail::set_error(error_detail, "ui.allowed_peer_uid out of range");
                 return config_fail(ErrorCode::InvalidArgument, "config invalid");
             }
@@ -715,6 +751,16 @@ inline Result<NodeConfig> load_config_file(
         return config;
     }
 
+    const auto status = std::filesystem::status(file_path, ec);
+    if (ec) {
+        detail::set_error(error_detail, "cannot stat config file");
+        return config_fail(ErrorCode::Io, "config stat failed", ec.value());
+    }
+    if (!std::filesystem::is_regular_file(status)) {
+        detail::set_error(error_detail, "config path is not a regular file");
+        return config_fail(ErrorCode::InvalidArgument, "config not regular file");
+    }
+
     std::ifstream input{file_path, std::ios::binary};
     if (!input) {
         detail::set_error(error_detail, "cannot open config file");
@@ -722,6 +768,10 @@ inline Result<NodeConfig> load_config_file(
     }
     std::string text;
     text.assign(std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{});
+    if (input.bad()) {
+        detail::set_error(error_detail, "cannot read config file");
+        return config_fail(ErrorCode::Io, "config read failed", errno);
+    }
     auto parsed = parse_config_text(text, paths, error_detail);
     if (parsed) {
         parsed->config_file = file_path;
@@ -798,11 +848,20 @@ inline Result<TextFileSnapshot> snapshot_text_file(std::string_view path) {
         return TextFileSnapshot{};
     }
 
+    const auto status = std::filesystem::status(file_path, ec);
+    if (ec) {
+        return config_fail(ErrorCode::Io, "snapshot stat failed", ec.value());
+    }
+    if (!std::filesystem::is_regular_file(status)) {
+        return config_fail(ErrorCode::InvalidArgument, "snapshot path not regular file");
+    }
+
     std::ifstream input{file_path, std::ios::binary};
     if (!input) {
         return config_fail(ErrorCode::Io, "snapshot open failed", errno);
     }
 
+    static constexpr std::size_t kMaxConfigFileBytes = 1024 * 1024;
     std::string content;
     std::array<char, 64 * 1024> buffer{};
     try {
@@ -810,11 +869,16 @@ inline Result<TextFileSnapshot> snapshot_text_file(std::string_view path) {
             input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
             const auto count = input.gcount();
             if (count > 0) {
+                if (content.size() + static_cast<std::size_t>(count) > kMaxConfigFileBytes) {
+                    return config_fail(ErrorCode::TooLarge, "config file too large");
+                }
                 content.append(buffer.data(), static_cast<std::size_t>(count));
             }
         }
     } catch (const std::ios_base::failure&) {
         return config_fail(ErrorCode::Io, "snapshot read failed");
+    } catch (const std::bad_alloc&) {
+        return config_fail(ErrorCode::Io, "snapshot out of memory");
     }
     if (!input.eof() || input.bad()) {
         return config_fail(ErrorCode::Io, "snapshot read failed");
@@ -831,9 +895,11 @@ inline Result<void> restore_text_file(std::string_view path, const TextFileSnaps
         return config_fail(ErrorCode::InvalidArgument, "restore path empty");
     }
     if (!snapshot.exists) {
-        if (::unlink(std::string{path}.c_str()) != 0 && errno != ENOENT) {
+        const std::filesystem::path file_path{std::string{path}};
+        if (::unlink(file_path.c_str()) != 0 && errno != ENOENT) {
             return config_fail(ErrorCode::Io, "restore unlink failed", errno);
         }
+        detail::fsync_parent_dir(file_path);
         return {};
     }
     return detail::write_text_file_atomic(path, snapshot.content, ".restore");

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cerrno>
 #include <utility>
 
 #include <unistd.h>
@@ -36,8 +37,13 @@ public:
     [[nodiscard]] int release() noexcept { return std::exchange(fd_, -1); }
 
     void reset(int fd = -1) noexcept {
+        if (fd_ == fd) {
+            return;
+        }
         if (fd_ >= 0) {
+            const int saved_errno = errno;
             ::close(fd_);
+            errno = saved_errno;
         }
         fd_ = fd;
     }

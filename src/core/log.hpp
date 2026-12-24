@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -69,6 +70,7 @@ inline std::optional<LogLevel> parse_log_level(std::string_view text) {
 
 namespace detail {
 
+inline std::mutex g_log_mutex;
 inline std::shared_ptr<spdlog::logger> g_logger;
 inline std::int64_t g_start_ns = 0;
 
@@ -99,9 +101,11 @@ inline std::string format_log_line(
     return line;
 }
 
-// 必须在创建任何工作线程之前调用；重入会重置全局日志器。
+// 必须在创建任何工作线程之前调用；重入会先释放旧日志器再重置全局日志器。
 inline Result<void> init_logging(LogLevel level, std::int64_t start_ns = 0) {
     try {
+        std::lock_guard lock{detail::g_log_mutex};
+        detail::g_logger.reset();
         detail::g_start_ns = start_ns != 0 ? start_ns : now_ns();
         spdlog::init_thread_pool(8192, 1);
         auto sink = std::make_shared<spdlog::sinks::stderr_sink_mt>();
@@ -119,28 +123,38 @@ inline Result<void> init_logging(LogLevel level, std::int64_t start_ns = 0) {
 }
 
 inline void shutdown_logging() {
-    detail::g_logger.reset();
+    std::shared_ptr<spdlog::logger> old;
+    {
+        std::lock_guard lock{detail::g_log_mutex};
+        old = std::move(detail::g_logger);
+    }
+    old.reset();
     spdlog::shutdown();
 }
 
 inline void set_log_level(LogLevel level) {
-    if (detail::g_logger != nullptr) {
-        detail::g_logger->set_level(detail::to_spdlog(level));
+    std::shared_ptr<spdlog::logger> logger;
+    {
+        std::lock_guard lock{detail::g_log_mutex};
+        logger = detail::g_logger;
+    }
+    if (logger != nullptr) {
+        logger->set_level(detail::to_spdlog(level));
     }
 }
 
 template <typename... Args>
 inline void log_message(
     LogLevel level, std::string_view module, fmt::format_string<Args...> format, Args&&... args) {
-    auto* logger = detail::g_logger.get();
-    const auto spdlog_level = detail::to_spdlog(level);
-    if (logger == nullptr) {
-        std::fprintf(
-            stderr, "[0000][%s][%s] log before init\n", std::string{log_level_name(level)}.c_str(),
-            std::string{module}.c_str());
-        return;
+    std::shared_ptr<spdlog::logger> logger;
+    std::int64_t start_ns = 0;
+    {
+        std::lock_guard lock{detail::g_log_mutex};
+        logger = detail::g_logger;
+        start_ns = detail::g_start_ns;
     }
-    if (!logger->should_log(spdlog_level)) {
+    const auto spdlog_level = detail::to_spdlog(level);
+    if (logger != nullptr && !logger->should_log(spdlog_level)) {
         return;
     }
 
@@ -150,8 +164,18 @@ inline void log_message(
     } catch (const std::exception&) {
         message = "log format error";
     }
-    const auto elapsed_ns = now_ns() - detail::g_start_ns;
-    logger->log(spdlog_level, "{}", format_log_line(elapsed_ns, level, module, message));
+    if (logger == nullptr) {
+        const auto line = format_log_line(0, level, module, message);
+        std::fprintf(stderr, "%s\n", line.c_str());
+        return;
+    }
+
+    try {
+        const auto elapsed_ns = now_ns() - start_ns;
+        logger->log(spdlog_level, "{}", format_log_line(elapsed_ns, level, module, message));
+    } catch (const std::exception&) {
+        // 日志器异常不向业务路径传播。
+    }
 }
 
 template <typename... Args>

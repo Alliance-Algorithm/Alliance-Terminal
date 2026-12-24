@@ -37,11 +37,13 @@ bool poll_until(mqtt::MqttClient& client, Pred&& pred, int timeout_ms) {
 }
 
 TEST(MqttClientIntegration, ConnectReconfigureBrokerAndClientId) {
-    test::Broker b1;
-    test::Broker b2;
-    if (!b1.start() || !b2.start()) {
+    if (!test::mosquitto_available()) {
         GTEST_SKIP() << "mosquitto unavailable";
     }
+    test::Broker b1;
+    test::Broker b2;
+    ASSERT_TRUE(b1.start());
+    ASSERT_TRUE(b2.start());
 
     mqtt::TopicNames names{};
     names[10] = "GameStatus";

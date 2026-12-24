@@ -24,11 +24,11 @@ inline constexpr std::uint8_t kMsgConfigState = 8;
 
 inline constexpr std::uint32_t kProtoVersion = 2;
 
-inline constexpr std::uint64_t kCapData = 1U << 0U;
-inline constexpr std::uint64_t kCapHealth = 1U << 1U;
-inline constexpr std::uint64_t kCapRecord = 1U << 2U;
-inline constexpr std::uint64_t kCapPublish = 1U << 3U;
-inline constexpr std::uint64_t kCapUpdateConfig = 1U << 4U;
+inline constexpr std::uint64_t kCapData = std::uint64_t{1} << 0U;
+inline constexpr std::uint64_t kCapHealth = std::uint64_t{1} << 1U;
+inline constexpr std::uint64_t kCapRecord = std::uint64_t{1} << 2U;
+inline constexpr std::uint64_t kCapPublish = std::uint64_t{1} << 3U;
+inline constexpr std::uint64_t kCapUpdateConfig = std::uint64_t{1} << 4U;
 
 inline constexpr std::uint32_t kFirstDownlinkChannel = 10;
 inline constexpr std::uint32_t kLastDownlinkChannel = 32;

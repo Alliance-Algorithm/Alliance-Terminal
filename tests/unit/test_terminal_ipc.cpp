@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -9,10 +10,13 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include "ipc.pb.h"
 #include "terminal_ipc/control_link.hpp"
+#include "terminal_ipc/fd.hpp"
 #include "terminal_ipc/frame.hpp"
 #include "terminal_ipc/seqpacket.hpp"
 #include "terminal_ipc/session.hpp"
+#include "terminal_ipc/wire.hpp"
 
 namespace {
 
@@ -143,6 +147,117 @@ TEST(SessionV2, SeqpacketPeerCredAndGapDetection) {
     ASSERT_TRUE(f3.has_value());
     EXPECT_EQ(f3->header.seq, 3U);
     EXPECT_EQ(rx.stats().rx_gaps, 1U);
+}
+
+TEST(TerminalIpcRegressions, WireTag64BitTruncationAndProtoInterop) {
+    // (1ULL << 35) | (1ULL << 3) 截断为 uint32 后会误判成 field=1，必须拒绝。
+    std::array<std::byte, 16> raw{};
+    link::wire::Writer writer{raw};
+    ASSERT_TRUE(writer.varint((1ULL << 35U) | (1ULL << 3U)).has_value());
+    link::wire::Reader reader{std::span<const std::byte>{raw.data(), writer.size()}};
+    const auto tag = reader.tag();
+    EXPECT_FALSE(tag.has_value());
+    EXPECT_EQ(tag.error().code, link::ErrorCode::Protocol);
+
+    // 验证手写 control_link 与 protoc 生成的 ipc.pb.h 线格式完全一致。
+    std::array<std::byte, 256> buf{};
+    link::HelloAck hand_ack{2, link::kCapUpData | link::kCapHealth, "2027-V1.0.0"};
+    const auto len = link::encode_hello_ack(hand_ack, buf);
+    ASSERT_TRUE(len.has_value());
+    terminal::ipc::HelloAck pb_ack;
+    ASSERT_TRUE(pb_ack.ParseFromArray(buf.data(), static_cast<int>(*len)));
+    EXPECT_EQ(pb_ack.proto_version(), 2U);
+    EXPECT_EQ(pb_ack.capabilities(), hand_ack.capabilities);
+    EXPECT_EQ(pb_ack.protocol_rev(), "2027-V1.0.0");
+
+    terminal::ipc::UpData pb_up;
+    pb_up.set_channel(link::kChannelCustomControl);
+    pb_up.set_t_src_ns(42424242LL);
+    pb_up.set_payload("XYZ");
+    std::string serialized;
+    ASSERT_TRUE(pb_up.SerializeToString(&serialized));
+    const auto* bytes = reinterpret_cast<const std::byte*>(serialized.data());
+    const auto hand_up = link::decode_up_data({bytes, serialized.size()});
+    ASSERT_TRUE(hand_up.has_value());
+    EXPECT_EQ(hand_up->channel, link::kChannelCustomControl);
+    EXPECT_EQ(hand_up->t_src_ns, 42424242LL);
+    EXPECT_EQ(hand_up->payload.size(), 3U);
+}
+
+TEST(TerminalIpcRegressions, SessionBoundsSeqZeroAnomalyAndMoveState) {
+    auto pair = link::Socket::pair();
+    ASSERT_TRUE(pair.has_value());
+
+    // UniqueFd 自重置不得关闭 fd。
+    const int dup_fd = ::dup(pair->first.fd());
+    ASSERT_GE(dup_fd, 0);
+    {
+        link::UniqueFd owned{dup_fd};
+        owned.reset(owned.get());
+        EXPECT_EQ(owned.get(), dup_fd);
+    }
+
+    // rx 限制 max_body_bytes = 16，tx 发 32 B 应被 rx 拒绝。
+    link::SessionOptions rx_opts{link::Role::Acceptor, 99, 16, &fake_clock};
+    link::Session rx{std::move(pair->second), rx_opts};
+    link::Session rx_moved{std::move(rx)};
+    EXPECT_EQ(rx.state(), link::SessionState::Closed);
+
+    std::array<std::byte, 64> raw_frame{};
+    std::array<std::byte, 32> big_body{};
+    link::FrameHeader hdr{};
+    hdr.msg_type = link::kMsgUpData;
+    hdr.session_id = 7;
+    hdr.seq = 1;
+    hdr.t_mono_ns = 100;
+    auto flen = link::encode_frame(hdr, big_body, raw_frame);
+    ASSERT_TRUE(flen.has_value());
+    ASSERT_TRUE(pair->first.send({raw_frame.data(), *flen}).has_value());
+
+    std::array<std::byte, 256> recv_buf{};
+    auto oversized = rx_moved.recv(recv_buf);
+    ASSERT_FALSE(oversized.has_value());
+    EXPECT_EQ(oversized.error().code, link::ErrorCode::TooLarge);
+
+    // 验证乱序帧不会回退 last_seq_ 制造虚假 gap，且 UINT64_MAX 不溢出。
+    auto pair2 = link::Socket::pair();
+    ASSERT_TRUE(pair2.has_value());
+    link::Session rx2{
+        std::move(pair2->second), link::SessionOptions{link::Role::Acceptor, 99, 128, &fake_clock}};
+    const std::array<std::byte, 2> small_body{std::byte{1}, std::byte{2}};
+
+    auto send_seq = [&](std::uint64_t seq) {
+        link::FrameHeader h{};
+        h.msg_type = link::kMsgUpData;
+        h.session_id = 88;
+        h.seq = seq;
+        h.t_mono_ns = 200;
+        auto n = link::encode_frame(h, small_body, raw_frame);
+        ASSERT_TRUE(n.has_value());
+        ASSERT_TRUE(pair2->first.send({raw_frame.data(), *n}).has_value());
+    };
+
+    send_seq(10);
+    ASSERT_TRUE(rx2.recv(recv_buf).has_value());
+    send_seq(2);  // 迟到/乱序
+    ASSERT_TRUE(rx2.recv(recv_buf).has_value());
+    EXPECT_EQ(rx2.stats().rx_anomalies, 1U);
+    EXPECT_EQ(rx2.stats().rx_gaps, 0U);
+    send_seq(11); // 紧接 10，不得因为 2 产生虚假 gap
+    ASSERT_TRUE(rx2.recv(recv_buf).has_value());
+    EXPECT_EQ(rx2.stats().rx_gaps, 0U);
+
+    send_seq(std::numeric_limits<std::uint64_t>::max());
+    ASSERT_TRUE(rx2.recv(recv_buf).has_value());
+    send_seq(1);  // 应判 anomaly，不可因 UINT64_MAX + 1 溢出判 gap
+    ASSERT_TRUE(rx2.recv(recv_buf).has_value());
+    EXPECT_EQ(rx2.stats().rx_anomalies, 2U);
+
+    // seq == 0 必须被拒绝
+    send_seq(0);
+    const auto bad_zero = rx2.recv(recv_buf);
+    ASSERT_FALSE(bad_zero.has_value());
+    EXPECT_EQ(bad_zero.error().code, link::ErrorCode::Protocol);
 }
 
 } // namespace

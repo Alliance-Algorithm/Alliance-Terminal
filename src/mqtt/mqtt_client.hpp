@@ -156,7 +156,7 @@ private:
     [[nodiscard]] static bool context_is_current(void* context, MqttClient*& self);
 
     bool create_handle();
-    void begin_retire_handle();
+    void begin_retire_handle(bool recreate_after_retire = false);
     void finish_retire();
     void start_connect(std::int64_t now_ns);
     bool start_subscribe();
@@ -623,13 +623,17 @@ inline bool MqttClient::create_handle() {
         active_context_ = nullptr;
         MQTTAsync_destroy(&handle_);
         handle_ = nullptr;
+        if (!contexts_.empty()) {
+            contexts_.pop_back();
+        }
         return false;
     }
     return true;
 }
 
-inline void MqttClient::begin_retire_handle() {
+inline void MqttClient::begin_retire_handle(bool recreate_after_retire) {
     if (handle_ == nullptr) {
+        recreate_after_retire_ = recreate_after_retire;
         return;
     }
     if (retire_thread_.joinable()) {
@@ -651,7 +655,7 @@ inline void MqttClient::begin_retire_handle() {
     lost_.store(false, std::memory_order_release);
     need_subscribe_ = false;
 
-    recreate_after_retire_ = false;
+    recreate_after_retire_ = recreate_after_retire;
     retire_done_.store(false, std::memory_order_release);
     retire_in_progress_ = true;
     retire_thread_ = std::jthread([this, old_handle]() mutable {
@@ -668,6 +672,11 @@ inline void MqttClient::finish_retire() {
         retire_thread_.join();
     }
     retire_in_progress_ = false;
+    // 旧句柄已完成 destroy 且当前无活跃句柄，旧 CallbackContext
+    // 可安全回收，避免长期断线重连累积内存。
+    if (handle_ == nullptr) {
+        contexts_.clear();
+    }
 }
 
 inline void MqttClient::start_connect(std::int64_t now_ns) {
@@ -771,8 +780,7 @@ inline void MqttClient::recreate_now(std::int64_t now_ns) {
         return;
     }
     if (handle_ != nullptr) {
-        begin_retire_handle();
-        recreate_after_retire_ = true;
+        begin_retire_handle(true);
         state_ = State::WaitRetry;
         next_retry_ns_ = now_ns;
         return;
@@ -794,9 +802,9 @@ inline void MqttClient::handle_lost(std::int64_t now_ns) {
     subscribed_.store(false, std::memory_order_release);
     need_subscribe_ = false;
     // 断连退役旧句柄，杜绝 Paho 内部尚未发出的旧指令在重连后补发。
-    recreate_after_retire_ = pending_recreate_;
+    const bool recreate = pending_recreate_;
     pending_recreate_ = false;
-    begin_retire_handle();
+    begin_retire_handle(recreate);
     state_ = State::WaitRetry;
     schedule_retry(now_ns);
 }

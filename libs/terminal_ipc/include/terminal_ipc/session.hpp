@@ -2,13 +2,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <span>
 #include <utility>
 
-#include <sys/random.h>
+#if defined(__linux__)
+# include <sys/random.h>
+#endif
 #include <unistd.h>
 
 #include "terminal_ipc/error.hpp"
@@ -44,7 +47,11 @@ inline std::int64_t monotonic_now_ns() noexcept {
 inline std::uint64_t generate_session_id() noexcept {
     std::uint64_t value = 0;
 #if defined(__linux__)
-    if (::getrandom(&value, sizeof value, 0) != static_cast<ssize_t>(sizeof value)) {
+    ssize_t rc = 0;
+    do {
+        rc = ::getrandom(&value, sizeof value, 0);
+    } while (rc < 0 && errno == EINTR);
+    if (rc != static_cast<ssize_t>(sizeof value)) {
         value = 0;
     }
 #endif
@@ -86,8 +93,35 @@ public:
 
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
-    Session(Session&&) noexcept = default;
-    Session& operator=(Session&&) noexcept = default;
+
+    Session(Session&& other) noexcept
+        : socket_{std::move(other.socket_)}
+        , role_{other.role_}
+        , state_{std::exchange(other.state_, SessionState::Closed)}
+        , session_id_{other.session_id_}
+        , peer_session_id_{other.peer_session_id_}
+        , tx_seq_{other.tx_seq_}
+        , last_seq_{other.last_seq_}
+        , max_body_bytes_{other.max_body_bytes_}
+        , now_ns_{other.now_ns_}
+        , stats_{other.stats_} {}
+
+    Session& operator=(Session&& other) noexcept {
+        if (this != &other) {
+            socket_ = std::move(other.socket_);
+            role_ = other.role_;
+            state_ = std::exchange(other.state_, SessionState::Closed);
+            session_id_ = other.session_id_;
+            peer_session_id_ = other.peer_session_id_;
+            tx_seq_ = other.tx_seq_;
+            last_seq_ = other.last_seq_;
+            max_body_bytes_ = other.max_body_bytes_;
+            now_ns_ = other.now_ns_;
+            stats_ = other.stats_;
+        }
+        return *this;
+    }
+
     ~Session() = default;
 
     [[nodiscard]] int fd() const noexcept { return socket_.fd(); }
@@ -136,6 +170,9 @@ public:
         if (body.size() > max_body_bytes_) {
             return tl::make_unexpected(make_error(ErrorCode::TooLarge, "body exceeds session max"));
         }
+        if (out.size() < kHeaderBytes + body.size()) {
+            return tl::make_unexpected(make_error(ErrorCode::TooLarge, "output buffer too small"));
+        }
 
         FrameHeader header{};
         header.proto_version = kFrameVersion;
@@ -154,8 +191,15 @@ public:
         if (frame.size() < kHeaderBytes) {
             return tl::make_unexpected(make_error(ErrorCode::InvalidArgument, "short frame"));
         }
+        if (frame.size() > kHeaderBytes + max_body_bytes_) {
+            return tl::make_unexpected(
+                make_error(ErrorCode::TooLarge, "frame exceeds session max"));
+        }
         auto result = socket_.send(frame);
         if (!result) {
+            if (result.error().code == ErrorCode::Closed) {
+                state_ = SessionState::Closed;
+            }
             return result;
         }
         ++stats_.tx_frames;
@@ -195,6 +239,10 @@ public:
             state_ = SessionState::Failed;
             return tl::make_unexpected(header.error());
         }
+        if (header->body_len > max_body_bytes_) {
+            state_ = SessionState::Failed;
+            return tl::make_unexpected(make_error(ErrorCode::TooLarge, "body exceeds session max"));
+        }
         if (auto valid = validate_frame_length(*header, length); !valid) {
             state_ = SessionState::Failed;
             return tl::make_unexpected(valid.error());
@@ -202,6 +250,10 @@ public:
         if (header->session_id == 0) {
             state_ = SessionState::Failed;
             return tl::make_unexpected(make_error(ErrorCode::Protocol, "zero session id"));
+        }
+        if (header->seq == 0) {
+            state_ = SessionState::Failed;
+            return tl::make_unexpected(make_error(ErrorCode::Protocol, "zero sequence number"));
         }
 
         if (peer_session_id_ == 0) {
@@ -214,13 +266,13 @@ public:
 
         if (stats_.rx_frames == 0) {
             last_seq_ = header->seq;
-        } else if (header->seq > last_seq_ + 1) {
-            stats_.rx_gaps += header->seq - last_seq_ - 1;
-            last_seq_ = header->seq;
         } else if (header->seq <= last_seq_) {
             ++stats_.rx_anomalies;
-            last_seq_ = header->seq;
         } else {
+            const auto delta = header->seq - last_seq_;
+            if (delta > 1) {
+                stats_.rx_gaps += delta - 1;
+            }
             last_seq_ = header->seq;
         }
         ++stats_.rx_frames;

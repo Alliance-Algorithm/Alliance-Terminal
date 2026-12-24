@@ -274,8 +274,12 @@ public:
             }
 
             if (rc > 0 && session_ && client_index >= 0
-                && (fds[client_index].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-                drain_client(slow);
+                && (fds[client_index].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                if (slow && (fds[client_index].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                    close_session("peer_closed");
+                } else {
+                    drain_client(slow);
+                }
             }
 
             if (session_ && phase_ == Phase::WaitHello && now >= handshake_deadline_) {
@@ -310,7 +314,7 @@ public:
         }
 
         if (session_) {
-            last_rx_gaps_ = session_->stats().rx_gaps;
+            total_rx_gaps_ += session_->stats().rx_gaps;
             session_->close();
             session_.reset();
         }
@@ -351,8 +355,8 @@ private:
         if (wait_ns <= 0) {
             return 0;
         }
-        const auto wait_ms = static_cast<int>((wait_ns + 999'999) / 1'000'000);
-        return std::clamp(wait_ms, 0, 10);
+        const std::int64_t wait_ms = std::min<std::int64_t>((wait_ns + 999'999) / 1'000'000, 10);
+        return static_cast<int>(wait_ms);
     }
 
     void accept_client(std::int64_t now) {
@@ -513,7 +517,6 @@ private:
             ++stats_.down_bad;
             return;
         }
-        ++stats_.down_rx;
         if (down->channel != link::kChannelCustomByteBlock) {
             ++stats_.down_bad;
             return;
@@ -528,7 +531,9 @@ private:
         const auto* block = std::get_if<rmmsg::CustomByteBlock>(&*decoded);
         if (block == nullptr || block->data().size() > 300) {
             ++stats_.down_bad;
+            return;
         }
+        ++stats_.down_rx;
     }
 
     void send_up(std::int64_t now) {
@@ -605,7 +610,7 @@ private:
             phase_ = Phase::Listening;
             return;
         }
-        last_rx_gaps_ = session_->stats().rx_gaps;
+        total_rx_gaps_ += session_->stats().rx_gaps;
         session_->close();
         session_.reset();
         phase_ = Phase::Listening;
@@ -623,7 +628,7 @@ private:
     }
 
     void print_summary() const {
-        const auto rx_gaps = session_ ? session_->stats().rx_gaps : last_rx_gaps_;
+        const auto rx_gaps = total_rx_gaps_ + (session_ ? session_->stats().rx_gaps : 0);
         std::printf(
             "SUMMARY rmcs_sim up_tx=%llu up_eagain=%llu health_tx=%llu down_rx=%llu "
             "down_bad=%llu handshakes=%llu hello_rejected=%llu disconnects=%llu faults=%llu "
@@ -658,7 +663,7 @@ private:
     Phase phase_ = Phase::Listening;
     std::int64_t handshake_deadline_ = 0;
     Stats stats_;
-    std::uint64_t last_rx_gaps_ = 0;
+    std::uint64_t total_rx_gaps_ = 0;
     std::array<std::byte, link::kHeaderBytes + link::kControlMaxBodyBytes> frame_buffer_{};
     std::array<std::byte, link::kControlMaxBodyBytes> body_buffer_{};
     std::array<std::byte, link::kHeaderBytes + link::kControlMaxBodyBytes> recv_buffer_{};
@@ -695,7 +700,8 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (arg == "--duration") {
-            if (!parse_double(next("--duration"), options.duration_s) || options.duration_s < 0.0) {
+            if (!parse_double(next("--duration"), options.duration_s) || options.duration_s < 0.0
+                || options.duration_s > 86400.0) {
                 std::fprintf(stderr, "invalid --duration\n");
                 return 2;
             }
@@ -733,37 +739,43 @@ int main(int argc, char** argv) {
             options.no_hello_ack = true;
         } else if (arg == "--protocol-rev") {
             options.protocol_rev = next("--protocol-rev");
+            if (options.protocol_rev.size() > 200) {
+                std::fprintf(stderr, "invalid --protocol-rev (too long)\n");
+                return 2;
+            }
         } else if (arg == "--drop-after") {
-            if (!parse_double(next("--drop-after"), options.drop_after)
-                || options.drop_after < 0.0) {
+            if (!parse_double(next("--drop-after"), options.drop_after) || options.drop_after < 0.0
+                || options.drop_after > 86400.0) {
                 std::fprintf(stderr, "invalid --drop-after\n");
                 return 2;
             }
         } else if (arg == "--drop-every") {
-            if (!parse_double(next("--drop-every"), options.drop_every)
-                || options.drop_every < 0.0) {
+            if (!parse_double(next("--drop-every"), options.drop_every) || options.drop_every <= 0.0
+                || options.drop_every > 86400.0) {
                 std::fprintf(stderr, "invalid --drop-every\n");
                 return 2;
             }
         } else if (arg == "--slow-after") {
-            if (!parse_double(next("--slow-after"), options.slow_after)
-                || options.slow_after < 0.0) {
+            if (!parse_double(next("--slow-after"), options.slow_after) || options.slow_after < 0.0
+                || options.slow_after > 86400.0) {
                 std::fprintf(stderr, "invalid --slow-after\n");
                 return 2;
             }
         } else if (arg == "--slow-for") {
-            if (!parse_double(next("--slow-for"), options.slow_for) || options.slow_for <= 0.0) {
+            if (!parse_double(next("--slow-for"), options.slow_for) || options.slow_for <= 0.0
+                || options.slow_for > 86400.0) {
                 std::fprintf(stderr, "invalid --slow-for\n");
                 return 2;
             }
         } else if (arg == "--stall-after") {
             if (!parse_double(next("--stall-after"), options.stall_after)
-                || options.stall_after < 0.0) {
+                || options.stall_after < 0.0 || options.stall_after > 86400.0) {
                 std::fprintf(stderr, "invalid --stall-after\n");
                 return 2;
             }
         } else if (arg == "--stall-for") {
-            if (!parse_double(next("--stall-for"), options.stall_for) || options.stall_for <= 0.0) {
+            if (!parse_double(next("--stall-for"), options.stall_for) || options.stall_for <= 0.0
+                || options.stall_for > 86400.0) {
                 std::fprintf(stderr, "invalid --stall-for\n");
                 return 2;
             }
@@ -838,6 +850,8 @@ int main(int argc, char** argv) {
     }
     if (::chmod(options.socket_path.c_str(), static_cast<mode_t>(options.socket_mode)) != 0) {
         std::fprintf(stderr, "cannot chmod socket: %s\n", std::strerror(errno));
+        listener->close();
+        ::unlink(options.socket_path.c_str());
         return 2;
     }
 
