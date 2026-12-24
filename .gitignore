@@ -1,0 +1,25 @@
+# 构建产物
+/build/
+build-*/
+dist/
+*.o
+*.a
+*.so
+*.so.*
+*.d
+*.deb
+*.AppImage
+compile_commands.json
+
+# 编辑器 / IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# 系统
+.DS_Store
+
+# 本地运行与录制数据
+*.local.toml
+.records/

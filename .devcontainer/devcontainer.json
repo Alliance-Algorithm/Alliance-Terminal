@@ -1,0 +1,54 @@
+{
+  "name": "Alliance-Terminal (Ubuntu 24.04)",
+  "build": {
+    "dockerfile": "../docker/Dockerfile",
+    "context": "..",
+    "target": "dev",
+    "options": [
+      "--network=host"
+    ],
+    "args": {
+      "APT_MIRROR": "http://mirrors.aliyun.com/ubuntu",
+      "http_proxy": "${localEnv:http_proxy}",
+      "https_proxy": "${localEnv:https_proxy}",
+      "no_proxy": "${localEnv:no_proxy}"
+    }
+  },
+  "workspaceMount": "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind,consistency=cached",
+  "workspaceFolder": "${localWorkspaceFolder}",
+  "remoteUser": "ubuntu",
+  "runArgs": [
+    "--network=host",
+    "--init",
+    "--shm-size=1g"
+  ],
+  "mounts": [
+    "source=alliance-terminal-ccache,target=/ccache,type=volume",
+    "source=${localEnv:XDG_RUNTIME_DIR},target=${localEnv:XDG_RUNTIME_DIR},type=bind",
+    "source=/tmp/.X11-unix,target=/tmp/.X11-unix,type=bind"
+  ],
+  "containerEnv": {
+    "CCACHE_DIR": "/ccache",
+    "DISPLAY": "${localEnv:DISPLAY}",
+    "WAYLAND_DISPLAY": "${localEnv:WAYLAND_DISPLAY}",
+    "XDG_RUNTIME_DIR": "${localEnv:XDG_RUNTIME_DIR}",
+    "DBUS_SESSION_BUS_ADDRESS": "${localEnv:DBUS_SESSION_BUS_ADDRESS}",
+    "XAUTHORITY": "${localEnv:XAUTHORITY}",
+    "QT_QPA_PLATFORM": "wayland;xcb"
+  },
+  "postCreateCommand": "ln -sfn build/dev/compile_commands.json compile_commands.json || true",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "llvm-vs-code-extensions.vscode-clangd",
+        "twxs.CMake"
+      ],
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "zsh",
+        "clangd.arguments": [
+          "--compile-commands-dir=build/dev"
+        ]
+      }
+    }
+  }
+}

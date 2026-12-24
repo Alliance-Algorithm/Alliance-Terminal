@@ -1,0 +1,38 @@
+# Alliance-Terminal 守护进程配置示例
+# 默认路径：$XDG_CONFIG_HOME/alliance-terminal/node.toml
+
+[ipc]
+# 本地控制项目（RMCS 终端桥）UDS 路径
+# socket_path = "~/.local/state/alliance-terminal/run/rmcs/control.sock"
+allowed_peer_uid = -1
+down_hz = 50
+health_timeout_ms = 3000
+
+[mqtt]
+broker = "tcp://192.168.12.1:3333"
+client_id = "1"
+keep_alive_s = 30
+connect_timeout_s = 5
+max_buffered_messages = 64
+
+[video]
+udp_port = 3334
+rcvbuf_bytes = 8388608
+# socket_path = "~/.local/state/alliance-terminal/run/video.sock"
+
+[record]
+# session_root = "~/.local/share/alliance-terminal/sessions"
+# off | ui | auto（auto 表示按比赛状态自动开录，比赛开始新建会话）
+mode = "auto"
+flush_interval_ms = 100
+queue_capacity = 512
+disk_warn_mib = 2048
+disk_stop_mib = 200
+
+[ui]
+# socket_path = "~/.local/state/alliance-terminal/run/ui.sock"
+allowed_peer_uid = -1
+health_hz = 1
+
+[log]
+level = "info"

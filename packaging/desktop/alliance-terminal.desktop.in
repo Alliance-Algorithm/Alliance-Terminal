@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Alliance Terminal
+Comment=RoboMaster custom terminal desktop client
+Exec=@EXEC@
+Icon=@ICON@
+Terminal=false
+Categories=Utility;
+StartupWMClass=alliance-terminal

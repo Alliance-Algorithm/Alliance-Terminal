@@ -1,0 +1,14 @@
+[Unit]
+Description=Alliance-Terminal communication and recording daemon
+
+[Service]
+Type=simple
+ExecStart=@EXEC@ --config %h/.config/alliance-terminal/node.toml
+Restart=always
+RestartSec=0.2
+KillSignal=SIGTERM
+TimeoutStopSec=10
+Environment=HOME=%h
+
+[Install]
+WantedBy=default.target
