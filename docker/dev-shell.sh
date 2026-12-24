@@ -79,7 +79,8 @@ if [ "$uid" -eq 1000 ]; then
 else
     host_cache=${XDG_CACHE_HOME:-"${HOME}/.cache"}
     persistent_home="${host_cache}/alliance-terminal/container-home-${uid}"
-    mkdir -p "$persistent_home"
+    mkdir -p "${persistent_home}/.local/state/alliance-terminal/run"
+    chmod 700 "${persistent_home}/.local/state/alliance-terminal/run"
     container_home="/home/terminal-user"
     run_args+=(--volume "${persistent_home}:${container_home}")
 fi

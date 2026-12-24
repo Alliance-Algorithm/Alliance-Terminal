@@ -108,6 +108,8 @@ RUN apt-get update \
 # 可选安装 oh-my-zsh（网络不通时仅告警，退回普通 zsh）
 ARG OMZ_REPOS="https://github.com/ohmyzsh/ohmyzsh.git https://gitee.com/mirrors/oh-my-zsh.git"
 USER ubuntu
+RUN mkdir -p /home/ubuntu/.local/state/alliance-terminal/run \
+    && chmod 700 /home/ubuntu/.local/state/alliance-terminal/run
 RUN set -e; \
     for repo in ${OMZ_REPOS}; do \
         if HOME=/home/ubuntu timeout 60 git clone --depth 1 "${repo}" /home/ubuntu/.oh-my-zsh; then \

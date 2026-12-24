@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+// 控制链路（rmcs_terminal_bridge ↔ terminal-node）的消息体（协议 v2）。
+// 32 字节大端帧头不在 protobuf 里（magic='A','T'、version=2、type、flags、body_len、session_id、seq、t_mono_ns）。
+// 完整线格式规范见 docs/ipc-protocol.md。
+
+package terminal.ipc;
+
+message Hello {
+  uint32 proto_version  = 1;
+  uint64 capabilities   = 2;
+  string client_version = 3;
+}
+
+message HelloAck {
+  uint32 proto_version = 1;
+  uint64 capabilities  = 2;
+  string protocol_rev  = 3;  // 官方协议版本，如 "2027-V1.0.0"
+}
+
+// 上行：终端桥发给 terminal-node 的控制快照，原样透传至 MQTT。
+message UpData {
+  uint32 channel  = 1;  // 与 topics.inc 统一：2 = CustomControl
+  int64  t_src_ns = 2;  // 终端桥采样时刻（同机 CLOCK_MONOTONIC）
+  bytes  payload  = 3;  // CustomControl 序列化字节；节点不解析、零修改
+}
+
+// 下行：裁判系统给机器人的自定义数据块，原样转发给终端桥。
+message DownData {
+  uint32 channel   = 1;  // 与 topics.inc 统一：26 = CustomByteBlock
+  int64  t_recv_ns = 2;  // terminal-node 从 MQTT 收到时刻
+  bytes  payload   = 3;  // CustomByteBlock 序列化字节；节点不解析、零修改
+}
+
+message Health {
+  uint32 state    = 1;
+  uint32 load_pct = 2;
+}

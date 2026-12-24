@@ -1,12 +1,101 @@
 find_package(GTest QUIET)
 
 if(GTest_FOUND)
-    add_executable(test_skeleton unit/test_skeleton.cpp)
-    target_compile_features(test_skeleton PRIVATE cxx_std_20)
-    target_link_libraries(test_skeleton PRIVATE terminal_core terminal_options GTest::gtest_main)
-    add_test(NAME test_skeleton COMMAND test_skeleton)
+    include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+    # 单元测试不套用 -Werror（避免 GTest 头文件误报）；头文件生产告警检查由 test_headers 承担
+    function(terminal_add_unit_test name)
+        add_executable(${name} ${ARGN})
+        target_compile_features(${name} PRIVATE cxx_std_20)
+        target_compile_options(${name} PRIVATE -Wall -Wextra)
+        target_link_libraries(
+            ${name}
+            PRIVATE terminal_core
+                    terminal_log
+                    terminal_config
+                    terminal_ipc
+                    terminal_ipc_client
+                    terminal_mqtt
+                    terminal_uilink
+                    rm_proto
+                    terminal_proto
+                    GTest::gtest_main
+        )
+        add_test(NAME ${name} COMMAND ${name})
+    endfunction()
+
+    terminal_add_unit_test(test_skeleton unit/test_skeleton.cpp)
+    terminal_add_unit_test(test_proto_codec unit/test_proto_codec.cpp)
+    terminal_add_unit_test(test_terminal_ipc unit/test_terminal_ipc.cpp)
+    terminal_add_unit_test(test_core_config unit/test_core_config.cpp)
+    terminal_add_unit_test(test_ipc_client unit/test_ipc_client.cpp)
+    terminal_add_unit_test(test_upstream_queue unit/test_upstream_queue.cpp)
+    terminal_add_unit_test(test_ui_link unit/test_ui_link.cpp)
+
+    # 公共头文件在生产严格告警策略（ci 含 -Werror）下完整编译
+    add_executable(test_headers unit/test_headers.cpp)
+    target_compile_features(test_headers PRIVATE cxx_std_20)
+    target_link_libraries(
+        test_headers
+        PRIVATE terminal_options
+                terminal_core
+                terminal_log
+                terminal_config
+                terminal_ipc
+                terminal_ipc_client
+                terminal_mqtt
+                terminal_uilink
+                rm_proto
+                terminal_proto
+    )
+    add_test(NAME test_headers COMMAND test_headers)
+
+    # 集成测试（依赖本地 mosquitto）
+    add_executable(test_mqtt_client integration/test_mqtt_client.cpp)
+    target_compile_features(test_mqtt_client PRIVATE cxx_std_20)
+    target_compile_options(test_mqtt_client PRIVATE -Wall -Wextra)
+    target_link_libraries(test_mqtt_client PRIVATE terminal_mqtt GTest::gtest_main)
+    add_test(NAME integration_mqtt_client COMMAND test_mqtt_client)
+    set_tests_properties(integration_mqtt_client PROPERTIES TIMEOUT 30 LABELS integration)
+
+    if(TARGET terminal_node AND TARGET rmcs_sim AND TARGET referee_sim)
+        add_executable(test_end_to_end integration/test_end_to_end.cpp)
+        target_compile_features(test_end_to_end PRIVATE cxx_std_20)
+        target_compile_options(test_end_to_end PRIVATE -Wall -Wextra)
+        target_link_libraries(test_end_to_end PRIVATE terminal_core GTest::gtest)
+        add_test(
+            NAME integration_end_to_end
+            COMMAND test_end_to_end
+                    $<TARGET_FILE:terminal_node>
+                    $<TARGET_FILE:rmcs_sim>
+                    $<TARGET_FILE:referee_sim>
+        )
+        add_dependencies(test_end_to_end terminal_node rmcs_sim referee_sim)
+        set_tests_properties(integration_end_to_end PROPERTIES TIMEOUT 40 LABELS integration)
+
+        add_executable(test_ui_hot_config integration/test_ui_hot_config.cpp)
+        target_compile_features(test_ui_hot_config PRIVATE cxx_std_20)
+        target_compile_options(test_ui_hot_config PRIVATE -Wall -Wextra)
+        target_link_libraries(
+            test_ui_hot_config
+            PRIVATE terminal_core
+                    terminal_config
+                    terminal_uilink
+                    rm_proto
+                    terminal_proto
+                    GTest::gtest
+        )
+        add_test(
+            NAME integration_ui_hot_config
+            COMMAND test_ui_hot_config
+                    $<TARGET_FILE:terminal_node>
+                    $<TARGET_FILE:rmcs_sim>
+                    $<TARGET_FILE:referee_sim>
+        )
+        add_dependencies(test_ui_hot_config terminal_node rmcs_sim referee_sim)
+        set_tests_properties(integration_ui_hot_config PROPERTIES TIMEOUT 45 LABELS integration)
+    endif()
 else()
-    message(STATUS "GTest not found; skipping unit tests")
+    message(STATUS "GTest not found; skipping unit and integration tests")
 endif()
 
 if(TARGET terminal_node)

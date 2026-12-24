@@ -1,0 +1,4 @@
+add_executable(ipc_probe main.cpp)
+set_target_properties(ipc_probe PROPERTIES OUTPUT_NAME ipc-probe)
+target_compile_features(ipc_probe PRIVATE cxx_std_20)
+target_link_libraries(ipc_probe PRIVATE terminal_options terminal_ipc_client terminal_core terminal_ipc)

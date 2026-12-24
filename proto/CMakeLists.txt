@@ -1,3 +1,49 @@
-# M1 阶段迁入 terminal.proto / ipc.proto / ui_link.proto / record.proto / topics.inc
-add_library(terminal_proto INTERFACE)
-target_include_directories(terminal_proto INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+find_package(Protobuf REQUIRED)
+
+if(TARGET protobuf::protoc)
+    set(_terminal_protoc protobuf::protoc)
+else()
+    set(_terminal_protoc ${Protobuf_PROTOC_EXECUTABLE})
+endif()
+
+set(_gen_dir ${CMAKE_CURRENT_BINARY_DIR}/generated)
+file(MAKE_DIRECTORY ${_gen_dir})
+
+set(_proto_files
+    rm/terminal.proto
+    ipc.proto
+    ui_link.proto
+    record.proto
+)
+
+set(_generated_sources)
+foreach(_proto IN LISTS _proto_files)
+    get_filename_component(_base ${_proto} NAME_WE)
+    get_filename_component(_dir ${_proto} DIRECTORY)
+    if(_dir)
+        set(_rel ${_dir}/${_base})
+    else()
+        set(_rel ${_base})
+    endif()
+
+    set(_cc ${_gen_dir}/${_rel}.pb.cc)
+    set(_hh ${_gen_dir}/${_rel}.pb.h)
+
+    add_custom_command(
+        OUTPUT ${_cc} ${_hh}
+        COMMAND ${_terminal_protoc}
+        ARGS --cpp_out=${_gen_dir} -I${CMAKE_CURRENT_SOURCE_DIR}
+             ${CMAKE_CURRENT_SOURCE_DIR}/${_proto}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${_proto} ${_terminal_protoc}
+        COMMENT "protoc ${_proto}"
+        VERBATIM
+    )
+    list(APPEND _generated_sources ${_cc})
+endforeach()
+
+add_library(terminal_proto STATIC ${_generated_sources})
+add_library(terminal::proto ALIAS terminal_proto)
+
+target_link_libraries(terminal_proto PUBLIC protobuf::libprotobuf)
+# 生成代码不参与本仓库的告警策略
+target_include_directories(terminal_proto SYSTEM PUBLIC ${_gen_dir})

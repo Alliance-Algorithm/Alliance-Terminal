@@ -1,0 +1,103 @@
+syntax = "proto3";
+
+// 展示与控制链路（terminal-node ↔ terminal-client）消息体。
+// 外层复用 terminal_ipc v2 32 字节大端帧头（magic='A','T'、version=2）。
+
+package terminal.ui;
+
+message ChannelDef {
+  uint32 id       = 1;  // 1..32（与 topics.inc 一致）
+  string topic    = 2;  // 官方 topic 名
+  uint32 qos      = 3;  // 0 或 1
+  bool   sendable = 4;  // 是否允许前端发（仅官方 7 条 UI 指令为 true）
+  bool   downlink = 5;  // 是否为 MQTT 下行展示通道（10..32）
+}
+
+// 当前生效的连接配置快照（随 UiHelloAck 及每次配置热更新后下发）。
+message UiConfigState {
+  string mqtt_broker     = 1;
+  string client_id       = 2;
+  uint32 video_udp_port  = 3;
+  string ipc_socket_path = 4;
+}
+
+// 运行期原子配置更新载荷（UiCmd op=4）；仅修改置位字段。
+message UiUpdateConfig {
+  optional string mqtt_broker     = 1;
+  optional string client_id       = 2;
+  optional uint32 video_udp_port  = 3;
+  optional string ipc_socket_path = 4;
+}
+
+message UiHello {
+  uint32 proto_version = 1;
+  string ui_version    = 2;
+}
+
+message UiHelloAck {
+  uint32              proto_version = 1;
+  uint64              capabilities  = 2;
+  repeated ChannelDef channels      = 3;
+  UiRecordState       record        = 4;
+  string              protocol_rev  = 5;
+  UiConfigState       config        = 6;
+}
+
+message UiData {
+  uint32 channel          = 1;
+  uint64 seq              = 2;
+  int64  t_recv_ns        = 3;
+  uint64 drops_since_last = 4;  // 仅本地可见，不上 MQTT
+  bytes  payload          = 5;
+}
+
+message UiHealth {
+  bool   ipc_connected        = 1;
+  bool   mqtt_connected       = 2;
+  uint32 ui_queue_depth       = 3;
+  uint64 dropped_total        = 4;
+  uint32 mqtt_blocked_ms      = 5;
+  uint32 latency_p50_us       = 6;
+  uint32 latency_p99_us       = 7;
+  uint64 last_data_age_ms     = 8;
+  string client_id            = 9;
+  uint32 mqtt_reconnects      = 10;
+  uint64 ipc_rx_gaps          = 11;
+  uint32 ipc_reconnects       = 12;
+  uint32 record_queue_depth   = 13;
+  uint64 record_dropped       = 14;
+  uint64 ui_tx_dropped        = 15;
+
+  // M2 图传健康度预留字段（M1 填 0）
+  uint32 video_fps_x10        = 16;
+  uint32 video_bitrate_kbps   = 17;
+  uint64 video_frames_dropped = 18;
+  uint32 video_latency_p50_us = 19;
+  uint32 video_latency_p99_us = 20;
+
+  // M2 磁盘空间监测预留字段（M1 填 0 / false）
+  uint64 disk_free_mib        = 21;
+  bool   disk_warn            = 22;
+  bool   disk_stopped         = 23;
+}
+
+message UiRecordState {
+  // starting/stopping 期间保持 true，finalize 完成才变 false。
+  bool   active       = 1;
+  string session_dir  = 2;  // 停止后保留最后一次目录
+  uint32 error        = 3;  // 0=none 1=open 2=write 3=disk_full 4=permission 5=not_ready
+  bool   disk_warning = 4;  // 低磁盘预警标志
+}
+
+message UiCmd {
+  uint32 corr    = 1;
+  uint32 op      = 2;  // 1=START_RECORD 2=STOP_RECORD 3=PUBLISH 4=UPDATE_CONFIG
+  uint32 channel = 3;  // op=3 时必填，必须是 sendable 通道（3..9）
+  bytes  payload = 4;  // op=3 为官方 protobuf 字节；op=4 为 UiUpdateConfig
+}
+
+message UiCmdAck {
+  uint32 corr   = 1;
+  uint32 result = 2;  // 0=Ok 1=QueueFull 2=NotSendable 3=MqttDown 4=RateLimited
+                      // 5=BadRequest 6=RecordError 7=InvalidConfig 8=Busy 9=Internal
+}
