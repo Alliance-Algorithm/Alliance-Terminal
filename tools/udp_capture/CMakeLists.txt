@@ -1,0 +1,4 @@
+add_executable(udp_capture main.cpp)
+set_target_properties(udp_capture PROPERTIES OUTPUT_NAME udp-capture)
+target_compile_features(udp_capture PRIVATE cxx_std_20)
+target_link_libraries(udp_capture PRIVATE terminal_options terminal_core terminal_ipc)

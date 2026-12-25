@@ -48,6 +48,8 @@ if(GTest_FOUND)
     terminal_add_unit_test(test_ipc_client unit/test_ipc_client.cpp)
     terminal_add_unit_test(test_upstream_queue unit/test_upstream_queue.cpp)
     terminal_add_unit_test(test_ui_link unit/test_ui_link.cpp)
+    terminal_add_unit_test(test_udp_capture unit/test_udp_capture.cpp)
+    target_include_directories(test_udp_capture PRIVATE ${PROJECT_SOURCE_DIR})
 
     # 集成测试（依赖本地 mosquitto）
     add_executable(test_mqtt_client integration/test_mqtt_client.cpp)
