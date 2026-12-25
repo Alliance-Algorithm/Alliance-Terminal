@@ -29,8 +29,10 @@
 #include "ipc/ipc_client.hpp"
 #include "mqtt/mqtt_client.hpp"
 #include "mqtt/upstream_queue.hpp"
+#include "rm/terminal.pb.h"
 #include "rm_proto/topics.hpp"
 #include "uilink/ui_server.hpp"
+#include "video/protocol.hpp"
 
 #ifndef TERMINAL_NODE_VERSION
 # define TERMINAL_NODE_VERSION "1.0.0"
@@ -57,6 +59,7 @@ using core::RecordMode;
 inline constexpr std::string_view kNodeVersion{TERMINAL_NODE_VERSION};
 inline constexpr std::string_view kProtocolRev{"2027-V1.0.0"};
 inline constexpr std::uint32_t kCustomControlTopicId = rm::proto::kCustomControlTopicId;
+inline constexpr std::uint32_t kGameStatusTopicId = rm::proto::kFirstDownlinkTopicId;
 inline constexpr std::uint32_t kCustomByteBlockTopicId = rm::proto::kCustomByteBlockTopicId;
 
 inline constexpr std::string_view ipc_state_name(ipc::IpClient::State state) {
@@ -75,10 +78,12 @@ class Node final
     , public ui::CommandSink {
 public:
     using VideoPortCallback = std::function<bool(std::uint32_t)>;
+    using VideoHealthCallback = std::function<video::VideoHealthStats()>;
 
     Node(
         NodeConfig config, int duration_s, std::string home_dir = {},
-        core::RecordSink* record_sink = nullptr, VideoPortCallback video_port_cb = {});
+        core::RecordSink* record_sink = nullptr, VideoPortCallback video_port_cb = {},
+        VideoHealthCallback video_health_cb = {});
     ~Node() override;
 
     Node(const Node&) = delete;
@@ -121,6 +126,7 @@ private:
     mqtt::TopicNames topic_names_;
     std::vector<mqtt::Subscription> subscriptions_;
     VideoPortCallback video_port_cb_;
+    VideoHealthCallback video_health_cb_;
 
     core::NullRecordSink default_record_sink_;
     core::RecordSink* record_sink_{&default_record_sink_};
@@ -153,6 +159,9 @@ private:
     std::atomic<std::uint64_t> down_messages_{0};
     std::atomic<std::uint64_t> ui_commands_sent_{0};
     std::atomic<std::uint64_t> ui_command_failures_{0};
+    std::atomic<std::int32_t> latest_game_stage_{-1};
+    std::atomic<std::uint64_t> game_stage_seq_{0};
+    std::uint64_t handled_game_stage_seq_{0};
 
     // 声明顺序决定析构顺序：mqtt_ 必须位于最后一个成员以最先析构，
     // 防止 Paho 回调线程触碰已销毁的 down_messages_/record_sink_/ipc_/ui_。
@@ -161,12 +170,13 @@ private:
 
 inline Node::Node(
     NodeConfig config, int duration_s, std::string home_dir, core::RecordSink* record_sink,
-    VideoPortCallback video_port_cb)
+    VideoPortCallback video_port_cb, VideoHealthCallback video_health_cb)
     : config_{std::move(config)}
     , home_dir_{home_dir.empty() ? core::default_paths().home : std::move(home_dir)}
     , topic_names_{build_topic_names()}
     , subscriptions_{build_subscriptions()}
     , video_port_cb_{std::move(video_port_cb)}
+    , video_health_cb_{std::move(video_health_cb)}
     , default_record_sink_{}
     , record_sink_{record_sink != nullptr ? record_sink : &default_record_sink_}
     , ipc_{make_ipc_config(config_)}
@@ -257,6 +267,15 @@ inline void Node::on_mqtt_message(
     std::uint32_t topic_id, std::span<const std::byte> payload, std::int64_t t_recv_ns) {
     ++down_messages_;
     record_sink_->on_down(topic_id, t_recv_ns, payload);
+    if (topic_id == kGameStatusTopicId && !payload.empty() && payload.size() <= 4096) {
+        rm::terminal::GameStatus status;
+        if (status.ParseFromArray(payload.data(), static_cast<int>(payload.size()))
+            && status.has_current_stage()) {
+            latest_game_stage_.store(
+                static_cast<std::int32_t>(status.current_stage()), std::memory_order_release);
+            game_stage_seq_.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
     if (topic_id == kCustomByteBlockTopicId) {
         (void)ipc_.queue_down(payload, t_recv_ns);
     }
@@ -378,6 +397,16 @@ inline void Node::handle_states(std::int64_t now_ns) {
         last_ipc_state_ = ipc_state;
     }
 
+    const auto stage_seq = game_stage_seq_.load(std::memory_order_acquire);
+    if (stage_seq != handled_game_stage_seq_) {
+        handled_game_stage_seq_ = stage_seq;
+        const auto stage = latest_game_stage_.load(std::memory_order_acquire);
+        if (stage >= 0) {
+            record_sink_->on_game_stage(static_cast<std::uint32_t>(stage), now_ns);
+        }
+    }
+    record_sink_->poll(now_ns);
+
     const auto snapshot = record_sink_->snapshot();
     const bool record_changed =
         snapshot.state != last_record_state_ || snapshot.error_code != last_record_error_
@@ -448,12 +477,12 @@ inline void Node::update_ui_health(std::int64_t now_ns, bool force) {
     health.set_record_dropped(record_dropped);
     health.set_ui_tx_dropped(ui_stats.tx_dropped);
 
-    // M2 预留字段（M1 填充录制统计中的磁盘信息或 0）
-    health.set_video_fps_x10(0);
-    health.set_video_bitrate_kbps(0);
-    health.set_video_frames_dropped(0);
-    health.set_video_latency_p50_us(0);
-    health.set_video_latency_p99_us(0);
+    const auto video_stats = video_health_cb_ ? video_health_cb_() : video::VideoHealthStats{};
+    health.set_video_fps_x10(video_stats.fps_x10);
+    health.set_video_bitrate_kbps(video_stats.bitrate_kbps);
+    health.set_video_frames_dropped(video_stats.frames_dropped);
+    health.set_video_latency_p50_us(video_stats.latency_p50_us);
+    health.set_video_latency_p99_us(video_stats.latency_p99_us);
     health.set_disk_free_mib(rec_stats.disk_free_mib);
     health.set_disk_warn(rec_stats.disk_warn);
     health.set_disk_stopped(rec_stats.disk_stopped);
@@ -492,6 +521,16 @@ inline ui::CommandReply Node::on_start_record(std::int64_t now_ns) {
     if (config_.record.mode == RecordMode::Off) {
         return ui::reply(ui::CommandResult::RecordError);
     }
+    const auto stage_seq = game_stage_seq_.load(std::memory_order_acquire);
+    if (stage_seq != handled_game_stage_seq_) {
+        handled_game_stage_seq_ = stage_seq;
+        const auto stage = latest_game_stage_.load(std::memory_order_acquire);
+        if (stage >= 0) {
+            record_sink_->on_game_stage(static_cast<std::uint32_t>(stage), now_ns);
+        }
+    }
+    record_sink_->poll(now_ns);
+
     const auto snapshot = record_sink_->snapshot();
     if (snapshot.state == core::RecordState::Active
         || snapshot.state == core::RecordState::Starting) {
@@ -625,6 +664,7 @@ inline ui::CommandReply Node::on_update_config(const ui::ConfigPatch& patch, std
 
     // 关键约束：修改配置与 ClientID 绝不中断正在进行的录制，仅写入 Marker。
     if (client_id_changed) {
+        record_sink_->set_client_id(config_.mqtt.client_id);
         const auto payload = std::span<const std::byte>{
             reinterpret_cast<const std::byte*>(config_.mqtt.client_id.data()),
             config_.mqtt.client_id.size()};
@@ -691,6 +731,15 @@ inline void Node::log_summary(std::int64_t now_ns) {
         kLogMqtt, "ui_cmd enqueued={} sent={} depth={} dropped_full={} dropped_rate={}",
         upstream_stats.enqueued, upstream_stats.sent, upstream_stats.depth,
         upstream_stats.dropped_full, upstream_stats.dropped_rate);
+    if (video_health_cb_) {
+        const auto vs = video_health_cb_();
+        log_info(
+            kLogVideo,
+            "udp_port={} fps_x10={} kbps={} pkts={} assembled={} dropped={} p50_us={} p99_us={} "
+            "clients={}",
+            vs.udp_port, vs.fps_x10, vs.bitrate_kbps, vs.packets_received, vs.frames_assembled,
+            vs.frames_dropped, vs.latency_p50_us, vs.latency_p99_us, vs.active_clients);
+    }
     last_summary_ns_ = now_ns;
 }
 

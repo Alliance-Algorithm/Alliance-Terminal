@@ -10,9 +10,12 @@ target_link_libraries(
             terminal_ipc
             terminal_ipc_client
             terminal_mqtt
+            terminal_video
+            terminal_record
             terminal_uilink
             rm_proto
             terminal_proto
+            PkgConfig::FFMPEG_MEDIA
 )
 add_test(NAME test_headers COMMAND test_headers)
 
@@ -33,9 +36,12 @@ if(GTest_FOUND)
                     terminal_ipc
                     terminal_ipc_client
                     terminal_mqtt
+                    terminal_video
+                    terminal_record
                     terminal_uilink
                     rm_proto
                     terminal_proto
+                    PkgConfig::FFMPEG_MEDIA
                     GTest::gtest_main
         )
         add_test(NAME ${name} COMMAND ${name})
@@ -50,6 +56,15 @@ if(GTest_FOUND)
     terminal_add_unit_test(test_ui_link unit/test_ui_link.cpp)
     terminal_add_unit_test(test_udp_capture unit/test_udp_capture.cpp)
     target_include_directories(test_udp_capture PRIVATE ${PROJECT_SOURCE_DIR})
+    terminal_add_unit_test(test_video_reassembler unit/test_video_reassembler.cpp)
+    terminal_add_unit_test(test_hevc_nal unit/test_hevc_nal.cpp)
+    target_include_directories(test_hevc_nal PRIVATE ${PROJECT_SOURCE_DIR})
+    terminal_add_unit_test(test_video_server unit/test_video_server.cpp)
+    terminal_add_unit_test(test_match_trigger unit/test_match_trigger.cpp)
+    terminal_add_unit_test(test_record_mkv unit/test_record_mkv.cpp)
+    target_include_directories(test_record_mkv PRIVATE ${PROJECT_SOURCE_DIR})
+    terminal_add_unit_test(test_hevc_decoder unit/test_hevc_decoder.cpp)
+    target_include_directories(test_hevc_decoder PRIVATE ${PROJECT_SOURCE_DIR})
 
     # 集成测试（依赖本地 mosquitto）
     add_executable(test_mqtt_client integration/test_mqtt_client.cpp)
@@ -101,6 +116,31 @@ if(GTest_FOUND)
         )
         add_dependencies(test_ui_hot_config terminal_node rmcs_sim referee_sim)
         set_tests_properties(integration_ui_hot_config PROPERTIES TIMEOUT 45 LABELS integration)
+    endif()
+
+    if(TARGET terminal_node AND TARGET video_sim AND TARGET record_dump)
+        add_executable(test_video_record integration/test_video_record.cpp)
+        target_compile_features(test_video_record PRIVATE cxx_std_20)
+        target_compile_options(test_video_record PRIVATE -Wall -Wextra)
+        target_link_libraries(
+            test_video_record
+            PRIVATE terminal_core
+                    terminal_video
+                    terminal_record
+                    terminal_uilink
+                    terminal_proto
+                    PkgConfig::FFMPEG_MEDIA
+                    GTest::gtest
+        )
+        add_test(
+            NAME integration_video_record
+            COMMAND test_video_record
+                    $<TARGET_FILE:terminal_node>
+                    $<TARGET_FILE:video_sim>
+                    $<TARGET_FILE:record_dump>
+        )
+        add_dependencies(test_video_record terminal_node video_sim record_dump)
+        set_tests_properties(integration_video_record PROPERTIES TIMEOUT 60 LABELS integration)
     endif()
 else()
     message(STATUS "GTest not found; skipping unit and integration tests")

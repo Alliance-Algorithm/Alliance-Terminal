@@ -12,6 +12,8 @@ target_link_libraries(
             terminal_ipc
             terminal_ipc_client
             terminal_mqtt
+            terminal_video
+            terminal_record
             terminal_uilink
             rm_proto
             terminal_proto

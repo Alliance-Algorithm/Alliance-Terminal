@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/">
+        <file>M2Preview.qml</file>
+    </qresource>
+</RCC>

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace terminal::core {
 
@@ -56,6 +57,8 @@ struct RecordStats {
     std::uint64_t up_dropped{0};
     std::uint64_t down_dropped{0};
     std::uint64_t record_dropped{0};
+    std::uint64_t video_frames{0};
+    std::uint64_t video_dropped{0};
     std::size_t queue_depth{0};
     std::uint64_t disk_free_mib{0};
     bool disk_warn{false};
@@ -76,6 +79,11 @@ public:
         std::uint32_t topic_id, std::int64_t t_mono_ns, std::span<const std::byte> payload) = 0;
     virtual void on_marker(
         RecordMarker marker, std::int64_t t_mono_ns, std::span<const std::byte> payload = {}) = 0;
+
+    virtual void on_game_stage(std::uint32_t /*stage*/, std::int64_t /*now_ns*/) {}
+    virtual void poll(std::int64_t /*now_ns*/) {}
+    virtual void set_client_id(std::string_view /*client_id*/) {}
+    virtual void shutdown() {}
 
     [[nodiscard]] virtual RecordSnapshot snapshot() const = 0;
     [[nodiscard]] virtual RecordStats stats() const = 0;
