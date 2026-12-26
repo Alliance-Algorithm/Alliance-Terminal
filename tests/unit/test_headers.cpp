@@ -27,6 +27,11 @@
 #include "terminal_ipc/seqpacket.hpp"
 #include "terminal_ipc/session.hpp"
 #include "terminal_ipc/wire.hpp"
+#include "ui/client_paths.hpp"
+#include "ui/layout/card_catalog.hpp"
+#include "ui/layout/grid_layout_engine.hpp"
+#include "ui/layout/hud_layout_engine.hpp"
+#include "ui/telemetry_store.hpp"
 #include "ui/video/hevc_decoder.hpp"
 #include "ui/video/video_client.hpp"
 #include "uilink/ui_client.hpp"
@@ -45,5 +50,7 @@ int main() {
     static_assert(terminal::ui::kProtoVersion == 2);
     static_assert(terminal::video::kStreamVersion == 1);
     static_assert(terminal::record::kManifestSchemaVersion == 2);
+    static_assert(terminal::ui::layout::kGridCols == 24);
+    static_assert(terminal::ui::layout::kGridRows == 14);
     return 0;
 }

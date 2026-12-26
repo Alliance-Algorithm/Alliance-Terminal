@@ -65,6 +65,134 @@ if(GTest_FOUND)
     target_include_directories(test_record_mkv PRIVATE ${PROJECT_SOURCE_DIR})
     terminal_add_unit_test(test_hevc_decoder unit/test_hevc_decoder.cpp)
     target_include_directories(test_hevc_decoder PRIVATE ${PROJECT_SOURCE_DIR})
+    terminal_add_unit_test(test_grid_layout unit/test_grid_layout.cpp)
+    terminal_add_unit_test(test_hud_layout unit/test_hud_layout.cpp)
+    terminal_add_unit_test(test_telemetry_store unit/test_telemetry_store.cpp)
+
+    find_package(Qt6 QUIET COMPONENTS Core Gui Network)
+    if(Qt6Core_FOUND AND Qt6Gui_FOUND AND Qt6Network_FOUND)
+        set(CMAKE_AUTOMOC ON)
+
+        add_executable(
+            test_layout_persistence
+            unit/test_layout_persistence.cpp
+            ${PROJECT_SOURCE_DIR}/src/ui/layout/layout_controller.hpp
+        )
+        target_compile_features(test_layout_persistence PRIVATE cxx_std_20)
+        target_compile_options(test_layout_persistence PRIVATE -Wall -Wextra)
+        target_link_libraries(
+            test_layout_persistence
+            PRIVATE terminal_core
+                    terminal_log
+                    terminal_config
+                    Qt6::Core
+                    GTest::gtest
+        )
+        add_test(NAME test_layout_persistence COMMAND test_layout_persistence)
+
+        add_executable(
+            test_single_instance
+            unit/test_single_instance.cpp
+            ${PROJECT_SOURCE_DIR}/src/ui/shell/single_instance.hpp
+        )
+        target_compile_features(test_single_instance PRIVATE cxx_std_20)
+        target_compile_options(test_single_instance PRIVATE -Wall -Wextra)
+        target_link_libraries(
+            test_single_instance
+            PRIVATE terminal_core
+                    Qt6::Core
+                    Qt6::Network
+                    GTest::gtest
+        )
+        add_test(NAME test_single_instance COMMAND test_single_instance)
+
+        if(TARGET terminal_client)
+            find_package(
+                Qt6
+                QUIET
+                COMPONENTS Widgets Quick Qml Multimedia QuickControls2
+            )
+            if(
+                Qt6Widgets_FOUND
+                AND Qt6Quick_FOUND
+                AND Qt6Qml_FOUND
+                AND Qt6Multimedia_FOUND
+                AND Qt6QuickControls2_FOUND
+            )
+                set(CMAKE_AUTORCC ON)
+                add_executable(
+                    test_canvas_interaction
+                    unit/test_canvas_interaction.cpp
+                    ${PROJECT_SOURCE_DIR}/src/ui/app_controller.hpp
+                    ${PROJECT_SOURCE_DIR}/src/ui/layout/layout_controller.hpp
+                    ${PROJECT_SOURCE_DIR}/src/ui/shell/node_supervisor.hpp
+                    ${PROJECT_SOURCE_DIR}/src/ui/video/video_surface_controller.hpp
+                    ${PROJECT_SOURCE_DIR}/src/client/qml/resources.qrc
+                )
+                target_compile_features(test_canvas_interaction PRIVATE cxx_std_20)
+                target_compile_options(test_canvas_interaction PRIVATE -Wall -Wextra)
+                target_link_libraries(
+                    test_canvas_interaction
+                    PRIVATE terminal_core
+                            terminal_log
+                            terminal_config
+                            terminal_video
+                            terminal_uilink
+                            rm_proto
+                            terminal_proto
+                            PkgConfig::FFMPEG_MEDIA
+                            Qt6::Widgets
+                            Qt6::Quick
+                            Qt6::Qml
+                            Qt6::Multimedia
+                            Qt6::QuickControls2
+                            Qt6::Network
+                            GTest::gtest
+                )
+                add_test(
+                    NAME test_canvas_interaction
+                    COMMAND ${CMAKE_COMMAND} -E env
+                            QT_QPA_PLATFORM=offscreen
+                            QT_QUICK_BACKEND=software
+                            $<TARGET_FILE:test_canvas_interaction>
+                )
+                set_tests_properties(test_canvas_interaction PROPERTIES TIMEOUT 30 LABELS ui)
+            endif()
+        endif()
+
+        if(TARGET terminal_node)
+            add_executable(
+                test_client_autostart
+                integration/test_client_autostart.cpp
+                ${PROJECT_SOURCE_DIR}/src/ui/app_controller.hpp
+                ${PROJECT_SOURCE_DIR}/src/ui/shell/node_supervisor.hpp
+            )
+            target_compile_features(test_client_autostart PRIVATE cxx_std_20)
+            target_compile_options(test_client_autostart PRIVATE -Wall -Wextra)
+            target_link_libraries(
+                test_client_autostart
+                PRIVATE terminal_core
+                        terminal_log
+                        terminal_config
+                        terminal_uilink
+                        rm_proto
+                        terminal_proto
+                        Qt6::Core
+                        Qt6::Gui
+                        Qt6::Network
+                        GTest::gtest
+            )
+            add_test(
+                NAME integration_client_autostart
+                COMMAND test_client_autostart $<TARGET_FILE:terminal_node>
+            )
+            add_dependencies(test_client_autostart terminal_node)
+            set_tests_properties(
+                integration_client_autostart
+                PROPERTIES TIMEOUT 30 LABELS integration
+            )
+        endif()
+    endif()
 
     # 集成测试（依赖本地 mosquitto）
     add_executable(test_mqtt_client integration/test_mqtt_client.cpp)
@@ -160,7 +288,16 @@ if(TARGET terminal_client)
         COMMAND ${CMAKE_COMMAND} -E env
                 QT_QPA_PLATFORM=offscreen
                 QT_QUICK_BACKEND=software
-                $<TARGET_FILE:terminal_client> --smoke
+                $<TARGET_FILE:terminal_client> --smoke --canvas grid
     )
     set_tests_properties(client_smoke PROPERTIES TIMEOUT 30 LABELS ui)
+
+    add_test(
+        NAME client_smoke_hud
+        COMMAND ${CMAKE_COMMAND} -E env
+                QT_QPA_PLATFORM=offscreen
+                QT_QUICK_BACKEND=software
+                $<TARGET_FILE:terminal_client> --smoke --canvas hud
+    )
+    set_tests_properties(client_smoke_hud PROPERTIES TIMEOUT 30 LABELS ui)
 endif()

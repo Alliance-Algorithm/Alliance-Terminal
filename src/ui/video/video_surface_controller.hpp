@@ -17,20 +17,19 @@
 #include <QVideoSink>
 
 #include "core/clock.hpp"
+#include "core/log.hpp"
 #include "ui/video/hevc_decoder.hpp"
-#include "uilink/ui_client.hpp"
 
 namespace terminal::ui::video {
 
-// 前端图传渲染控制器（M2 预览窗 & M3/M4 图传卡片共用）：
-// - 将解码输出的 NV12 / YUV420P 直接送入 Qt6 QVideoSink（GPU 完成 YUV->RGB、缩放及 180° 旋转）；
+// 前端图传渲染控制器（M3 grid 图传卡 & hud 底层视口共用；M5 回放直接复用）：
+// - 将解码输出的 NV12 / YUV420P 直接送入 Qt6 QVideoSink（GPU 完成 YUV->RGB、缩放与 180° 旋转）；
 // - GUI 线程合帧提交：仅提交最新一帧，避免高帧率下阻塞事件循环；
-// - 同时挂载 UiClient（50ms 轮询）以驱动录制启停与健康度/磁盘告警展示。
+// - 缓存最近上屏帧：在 grid ↔ hud 切换 VideoOutput 时立即补绘，消除切换瞬间黑屏。
 class VideoSurfaceController : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVideoSink* videoSink READ videoSink WRITE setVideoSink NOTIFY videoSinkChanged)
     Q_PROPERTY(bool videoConnected READ videoConnected NOTIFY statsChanged)
-    Q_PROPERTY(bool uiConnected READ uiConnected NOTIFY uiStateChanged)
     Q_PROPERTY(QString decoderBackend READ decoderBackend NOTIFY statsChanged)
     Q_PROPERTY(int videoWidth READ videoWidth NOTIFY statsChanged)
     Q_PROPERTY(int videoHeight READ videoHeight NOTIFY statsChanged)
@@ -41,27 +40,13 @@ class VideoSurfaceController : public QObject {
     Q_PROPERTY(quint64 framesDecoded READ framesDecoded NOTIFY statsChanged)
     Q_PROPERTY(quint64 framesDropped READ framesDropped NOTIFY statsChanged)
     Q_PROPERTY(int rotationDeg READ rotationDeg WRITE setRotationDeg NOTIFY rotationDegChanged)
-    Q_PROPERTY(bool recordActive READ recordActive NOTIFY uiStateChanged)
-    Q_PROPERTY(bool diskWarning READ diskWarning NOTIFY uiStateChanged)
-    Q_PROPERTY(QString sessionDir READ sessionDir NOTIFY uiStateChanged)
 
 public:
     explicit VideoSurfaceController(
-        std::string video_socket_path, std::string ui_socket_path, bool prefer_vaapi = true,
-        QObject* parent = nullptr)
+        std::string video_socket_path, bool prefer_vaapi = true, QObject* parent = nullptr)
         : QObject(parent)
         , video_socket_path_{std::move(video_socket_path)}
-        , ui_socket_path_{std::move(ui_socket_path)}
         , prefer_vaapi_{prefer_vaapi} {
-        if (!ui_socket_path_.empty()) {
-            UiClientConfig ucfg{};
-            ucfg.socket_path = ui_socket_path_;
-            ui_client_ = std::make_unique<UiClient>(std::move(ucfg));
-        }
-
-        ui_timer_.setInterval(50);
-        connect(&ui_timer_, &QTimer::timeout, this, &VideoSurfaceController::pollUi);
-
         stats_timer_.setInterval(250);
         connect(&stats_timer_, &QTimer::timeout, this, &VideoSurfaceController::refreshStats);
     }
@@ -80,20 +65,13 @@ public:
                 [this](bool up) { onVideoConnection(up); });
         }
         pipeline_->start();
-        if (ui_client_) {
-            ui_timer_.start();
-        }
         stats_timer_.start();
     }
 
     void stop() {
         stats_timer_.stop();
-        ui_timer_.stop();
         if (pipeline_) {
             pipeline_->stop();
-        }
-        if (ui_client_) {
-            ui_client_->close();
         }
     }
 
@@ -104,11 +82,13 @@ public:
             return;
         }
         sink_ = sink;
+        if (sink_ && last_presented_frame_.has_value()) {
+            sink_->setVideoFrame(*last_presented_frame_);
+        }
         emit videoSinkChanged();
     }
 
     [[nodiscard]] bool videoConnected() const noexcept { return video_connected_; }
-    [[nodiscard]] bool uiConnected() const noexcept { return ui_connected_; }
     [[nodiscard]] QString decoderBackend() const { return decoder_backend_; }
     [[nodiscard]] int videoWidth() const noexcept { return video_width_; }
     [[nodiscard]] int videoHeight() const noexcept { return video_height_; }
@@ -119,9 +99,6 @@ public:
     [[nodiscard]] quint64 framesDecoded() const noexcept { return frames_decoded_; }
     [[nodiscard]] quint64 framesDropped() const noexcept { return frames_dropped_; }
     [[nodiscard]] int rotationDeg() const noexcept { return rotation_deg_; }
-    [[nodiscard]] bool recordActive() const noexcept { return record_active_; }
-    [[nodiscard]] bool diskWarning() const noexcept { return disk_warning_; }
-    [[nodiscard]] QString sessionDir() const { return session_dir_; }
 
     void setRotationDeg(int deg) {
         const int normalized = (deg == 180) ? 180 : 0;
@@ -134,23 +111,10 @@ public:
 
     Q_INVOKABLE void toggleRotation() { setRotationDeg(rotation_deg_ == 0 ? 180 : 0); }
 
-    Q_INVOKABLE void toggleRecord() {
-        if (!ui_client_ || ui_client_->state() != UiClient::State::Active) {
-            return;
-        }
-        if (record_active_) {
-            (void)ui_client_->stop_record();
-        } else {
-            (void)ui_client_->start_record();
-        }
-        ui_client_->poll(core::now_ns());
-    }
-
 signals:
     void videoSinkChanged();
     void statsChanged();
     void rotationDegChanged();
-    void uiStateChanged();
 
 private:
     struct PendingPresentation {
@@ -175,7 +139,6 @@ private:
         const int ch = (h + 1) / 2;
         const int cw = (w + 1) / 2;
 
-        // 拷贝 Y 平面（尊重 QVideoFrame 目标 stride）。
         auto* dst_y = out.bits(0);
         const int dst_y_stride = out.bytesPerLine(0);
         for (int y = 0; y < h; ++y) {
@@ -244,10 +207,13 @@ private:
             pending_frame_.reset();
             present_scheduled_ = false;
         }
-        if (item.has_value() && sink_) {
-            sink_->setVideoFrame(item->frame);
-            if (pipeline_) {
-                pipeline_->record_present_latency(item->first_pkt_mono_ns, core::now_ns());
+        if (item.has_value()) {
+            last_presented_frame_ = item->frame;
+            if (sink_) {
+                sink_->setVideoFrame(item->frame);
+                if (pipeline_) {
+                    pipeline_->record_present_latency(item->first_pkt_mono_ns, core::now_ns());
+                }
             }
         }
     }
@@ -262,30 +228,6 @@ private:
                 }
             },
             Qt::QueuedConnection);
-    }
-
-    void pollUi() {
-        if (!ui_client_) {
-            return;
-        }
-        ui_client_->poll(core::now_ns());
-        const bool next_ui_conn = ui_client_->state() == UiClient::State::Active;
-        const bool next_rec_active = ui_client_->has_record() && ui_client_->record().active();
-        const bool next_disk_warn =
-            (ui_client_->has_record() && ui_client_->record().disk_warning())
-            || (ui_client_->has_health() && ui_client_->health().disk_warn());
-        const QString next_dir = ui_client_->has_record()
-                                   ? QString::fromStdString(ui_client_->record().session_dir())
-                                   : QString{};
-
-        if (next_ui_conn != ui_connected_ || next_rec_active != record_active_
-            || next_disk_warn != disk_warning_ || next_dir != session_dir_) {
-            ui_connected_ = next_ui_conn;
-            record_active_ = next_rec_active;
-            disk_warning_ = next_disk_warn;
-            session_dir_ = next_dir;
-            emit uiStateChanged();
-        }
     }
 
     void refreshStats() {
@@ -305,17 +247,21 @@ private:
         latency_p99_ms_ = s.latency_p99_ms;
         frames_decoded_ = s.frames_decoded;
         frames_dropped_ = s.frames_dropped;
+        if (!logged_first_frame_ && frames_decoded_ > 0) {
+            logged_first_frame_ = true;
+            core::log_info(
+                core::kLogVideo, "client decoded first frame backend={} size={}x{}",
+                decoder_backend_.toStdString(), video_width_, video_height_);
+        }
         emit statsChanged();
     }
 
     std::string video_socket_path_;
-    std::string ui_socket_path_;
     bool prefer_vaapi_{true};
 
     QPointer<QVideoSink> sink_;
+    std::optional<QVideoFrame> last_presented_frame_;
     std::unique_ptr<AsyncVideoPipeline> pipeline_;
-    std::unique_ptr<UiClient> ui_client_;
-    QTimer ui_timer_;
     QTimer stats_timer_;
 
     std::mutex pending_mutex_;
@@ -323,7 +269,6 @@ private:
     bool present_scheduled_{false};
 
     bool video_connected_{false};
-    bool ui_connected_{false};
     QString decoder_backend_{QStringLiteral("INIT")};
     int video_width_{0};
     int video_height_{0};
@@ -334,9 +279,7 @@ private:
     quint64 frames_decoded_{0};
     quint64 frames_dropped_{0};
     int rotation_deg_{0};
-    bool record_active_{false};
-    bool disk_warning_{false};
-    QString session_dir_;
+    bool logged_first_frame_{false};
 };
 
 } // namespace terminal::ui::video

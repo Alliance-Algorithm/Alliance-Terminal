@@ -295,15 +295,8 @@ public:
                 return false;
             }
 
-            const std::string config_path = (dir_.path() / "mosquitto.conf").string();
+            const std::string port_arg = std::to_string(port_);
             const std::string log_path = (dir_.path() / "mosquitto.log").string();
-            {
-                std::ofstream config{config_path, std::ios::trunc};
-                config << "listener " << port_ << " 127.0.0.1\n"
-                       << "allow_anonymous true\n"
-                       << "persistence false\n"
-                       << "log_dest stdout\n";
-            }
 
             pid_ = ::fork();
             if (pid_ < 0) {
@@ -316,9 +309,9 @@ public:
                     (void)::dup2(log_fd, STDOUT_FILENO);
                     (void)::dup2(log_fd, STDERR_FILENO);
                 }
+                // 使用 mosquitto 内置本地回环模式（-p <port>），无需写入临时配置文件。
                 ::execlp(
-                    "mosquitto", "mosquitto", "-c", config_path.c_str(),
-                    static_cast<char*>(nullptr));
+                    "mosquitto", "mosquitto", "-p", port_arg.c_str(), static_cast<char*>(nullptr));
                 ::_exit(127);
             }
 

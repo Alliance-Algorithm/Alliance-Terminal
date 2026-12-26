@@ -905,13 +905,18 @@ inline Result<void> restore_text_file(std::string_view path, const TextFileSnaps
     return detail::write_text_file_atomic(path, snapshot.content, ".restore");
 }
 
+inline Result<void> write_text_file_atomic(
+    std::string_view path, std::string_view content, std::string_view temp_suffix = ".tmp") {
+    return detail::write_text_file_atomic(path, content, temp_suffix);
+}
+
 inline Result<void> save_config_atomic(
     std::string_view path, const NodeConfig& config, std::string* error_detail = nullptr) {
     if (auto valid = validate_config(config, error_detail); !valid) {
         return valid;
     }
     const std::string text = serialize_config_toml(config);
-    return detail::write_text_file_atomic(path, text, ".tmp");
+    return write_text_file_atomic(path, text, ".tmp");
 }
 
 } // namespace terminal::core

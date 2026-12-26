@@ -1,5 +1,20 @@
 <RCC>
     <qresource prefix="/">
-        <file>M2Preview.qml</file>
+        <file>qmldir</file>
+        <file>Theme.qml</file>
+        <file>LineIcon.qml</file>
+        <file>Main.qml</file>
+        <file>TopBar.qml</file>
+        <file>EditBar.qml</file>
+        <file>GridCanvas.qml</file>
+        <file>HudCanvas.qml</file>
+        <file>CardHost.qml</file>
+        <file>SettingsModal.qml</file>
+        <file>AddCardModal.qml</file>
+        <file>ToastOverlay.qml</file>
+        <file>cards/VideoFeedCard.qml</file>
+        <file>cards/HealthSummaryCard.qml</file>
+        <file>cards/SkeletonCard.qml</file>
+        <file>icons/alliance-terminal.png</file>
     </qresource>
 </RCC>

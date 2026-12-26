@@ -119,11 +119,21 @@ if [ "$gui" -eq 1 ]; then
         echo "warning: XDG_RUNTIME_DIR is unset or missing; Wayland/DBus may fail" >&2
     fi
 
-    for env_name in DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS XAUTHORITY; do
+    for env_name in DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS XAUTHORITY \
+                    XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE; do
         if [ -n "${!env_name:-}" ]; then
             run_args+=(--env "${env_name}")
         fi
     done
+
+    # Ubuntu 宿主机默认启用 docker-default AppArmor 策略，会拦截容器连接宿主机 Session D-Bus
+    # 导致 Qt6 QDBusTrayIcon 无法注册 StatusNotifierItem/dbusmenu 原生托盘菜单；
+    # 仅在本地 --gui 模式且宿主机存在 Session D-Bus 时放开该容器的 AppArmor 限制。
+    if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] \
+       && [ -r /sys/module/apparmor/parameters/enabled ] \
+       && [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || true)" = "Y" ]; then
+        run_args+=(--security-opt apparmor=unconfined)
+    fi
 
     if [ -n "${XAUTHORITY:-}" ] && [ -f "${XAUTHORITY}" ]; then
         case "${XAUTHORITY}" in

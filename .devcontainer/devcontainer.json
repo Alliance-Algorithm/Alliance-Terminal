@@ -20,7 +20,8 @@
   "runArgs": [
     "--network=host",
     "--init",
-    "--shm-size=1g"
+    "--shm-size=1g",
+    "--security-opt=apparmor=unconfined"
   ],
   "mounts": [
     "source=alliance-terminal-ccache,target=/ccache,type=volume",
@@ -34,6 +35,9 @@
     "XDG_RUNTIME_DIR": "${localEnv:XDG_RUNTIME_DIR}",
     "DBUS_SESSION_BUS_ADDRESS": "${localEnv:DBUS_SESSION_BUS_ADDRESS}",
     "XAUTHORITY": "${localEnv:XAUTHORITY}",
+    "XDG_CURRENT_DESKTOP": "${localEnv:XDG_CURRENT_DESKTOP}",
+    "XDG_SESSION_DESKTOP": "${localEnv:XDG_SESSION_DESKTOP}",
+    "XDG_SESSION_TYPE": "${localEnv:XDG_SESSION_TYPE}",
     "QT_QPA_PLATFORM": "wayland;xcb"
   },
   "postCreateCommand": "ln -sfn build/dev/compile_commands.json compile_commands.json || true",
